@@ -1,0 +1,32 @@
+{
+  "name": "appls-generative",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "predev": "node scripts/prebuild.mjs",
+    "dev": "vite",
+    "prebuild": "node scripts/prebuild.mjs",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "geist": "1.9.2",
+    "puppeteer-core": "25.19.0",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vite": "8.4.0"
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-javascript": "6.2.5",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@lezer/highlight": "1.2.5",
+    "codemirror": "6.0.2",
+    "mp4-muxer": "5.2.2",
+    "sucrase": "3.35.1"
+  }
+}

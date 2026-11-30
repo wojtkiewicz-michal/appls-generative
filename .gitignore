@@ -1,0 +1,6 @@
+node_modules
+dist
+.DS_Store
+src/fonts
+public/icons
+package-lock.json

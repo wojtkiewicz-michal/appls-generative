@@ -1,0 +1,43 @@
+// Runs user sketches off the main thread so a bad loop never freezes the app.
+import { transform } from "sucrase";
+import type { LayerStyle, ParamValue, SheetSpec, SketchResult } from "../model";
+import { MODULE, Sketch, beginRun, type SketchDef } from "./api";
+
+export interface RunRequest {
+  id: number;
+  code: string;
+  values: Record<string, ParamValue>;
+  seed: number;
+  sheet: SheetSpec;
+  styles: Record<string, Partial<LayerStyle>>;
+}
+
+self.onmessage = (e: MessageEvent<RunRequest>) => {
+  const req = e.data;
+  const t0 = performance.now();
+  const ctx = beginRun(req.values);
+  const result: SketchResult = { ok: false, log: ctx.log, params: ctx.defs, layers: [], sheet: req.sheet, ms: 0 };
+  try {
+    const js = transform(req.code, { transforms: ["typescript", "imports"], production: true }).code;
+    const mod: { exports: Record<string, unknown> } = { exports: {} };
+    const req2 = (name: string) => {
+      if (name === "appls") return MODULE;
+      throw new Error(`Unknown module '${name}'. Only 'appls' can be imported.`);
+    };
+    new Function("require", "exports", "module", js)(req2, mod.exports, mod);
+    const def = (mod.exports.default ?? mod.exports) as SketchDef;
+    if (!def || !(def as SketchDef).__appls) throw new Error("The sketch must `export default sketch(...)`.");
+    const s = new Sketch(req.sheet, req.seed, { ...(def.opts.layers ?? {}) });
+    def.fn(s);
+    const layers = s.toLayers();
+    // UI overrides of colour / width win over code defaults
+    for (const l of layers) Object.assign(l, req.styles[l.name] ?? {});
+    result.layers = layers;
+    result.ok = true;
+  } catch (err) {
+    const e2 = err as Error;
+    result.error = `${e2.name}: ${e2.message}`;
+  }
+  result.ms = performance.now() - t0;
+  (self as unknown as Worker).postMessage({ id: req.id, result });
+};
