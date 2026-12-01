@@ -18,8 +18,10 @@ import { newProject } from "./project";
 import { drawSheet, type Bbox, type View } from "./render/draw";
 import { DEFAULT_PLOT, estimatePlot, fmtDuration, type PlotSettings } from "./plot";
 import { openExport } from "./ui/exportSheet";
-import { openProjects } from "./ui/projectsSheet";
-import { h, clear } from "./ui/dom";
+import { openNewProject, openSync } from "./ui/projectsSheet";
+import { renderGallery } from "./ui/projectsView";
+import { apply as applyVariation, differs, migratePresets, nextName, renameProject, snapshot, updateFrom } from "./variations";
+import { h, clear, overlay } from "./ui/dom";
 
 // ------------------------------------------------------------------ state
 let project!: Project;
@@ -33,9 +35,17 @@ const plotSettings: PlotSettings = { ...DEFAULT_PLOT, ...JSON.parse(localStorage
 // ------------------------------------------------------------------ layout
 const app = document.getElementById("app")!;
 
-const nameBtn = h("button", { class: "btn small", title: "Projects" }, "");
+const modeBtns = {
+  gallery: h("button", { onclick: () => setMode("gallery") }, "Projects"),
+  studio: h("button", { onclick: () => setMode("studio") }, "Studio"),
+};
+const modeSeg = h("div", { class: "seg", role: "group", "aria-label": "View" }, [modeBtns.gallery, modeBtns.studio]);
+const nameInput = h("input", { class: "pname", "aria-label": "Project name", spellcheck: "false", autocomplete: "off" }) as HTMLInputElement;
+const varLabel = h("span", { class: "varlabel muted" }, "");
+const newBtn = h("button", { class: "btn primary" }, "New project");
+const syncBtn = h("button", { class: "btn" }, "GitHub sync");
 const codeToggle = h("button", { class: "btn small codeToggle" }, "Code");
-const statusEl = h("span", { class: "muted hide-sm", style: "font-size:12px" }, "");
+const statusEl = h("span", { class: "muted hide-sm statusmsg", style: "font-size:12px" }, "");
 const exportBtn = h("button", { class: "btn primary" }, "Export");
 const trackBtns: Record<Track, HTMLElement> = {
   plot: h("button", { onclick: () => setTrack("plot") }, "Plot"),
@@ -43,16 +53,22 @@ const trackBtns: Record<Track, HTMLElement> = {
   animate: h("button", { onclick: () => setTrack("animate") }, "Animate"),
 };
 const track = h("div", { class: "seg", role: "group", "aria-label": "Output track" }, Object.values(trackBtns));
+const studioOnly = [nameInput, varLabel, codeToggle, track, exportBtn];
+const galleryOnly = [syncBtn, newBtn];
 const header = h("header", { class: "top" }, [
   h("span", { class: "brand" }, "APPLS"),
   h("span", { class: "divider" }),
-  nameBtn,
+  modeSeg,
+  nameInput,
+  varLabel,
   codeToggle,
   h("span", { class: "spacer" }),
   track,
   h("span", { class: "spacer" }),
   statusEl,
   exportBtn,
+  syncBtn,
+  newBtn,
 ]);
 
 const editorHost = h("div", { class: "editor" });
@@ -87,26 +103,70 @@ stage.insertBefore(transport, statusLine);
 
 const paramsSec = h("section");
 const seedSec = h("section");
-const presetsSec = h("section");
+const varsSec = h("section", { class: "vars" });
 const layersSec = h("section");
 const plotSec = h("section");
 const printSec = h("section");
 const animSec = h("section");
-const inspector = h("aside", { class: "inspector", "aria-label": "Inspector" }, [paramsSec, seedSec, presetsSec, layersSec, plotSec]);
+const inspector = h("aside", { class: "inspector", "aria-label": "Inspector" }, [paramsSec, seedSec, varsSec, layersSec, plotSec]);
 
-app.append(header, h("main", { class: "work" }, [codePanel, stage, inspector]));
+const workEl = h("main", { class: "work" }, [codePanel, stage, inspector]);
+const galleryEl = h("main", { class: "gallery", "aria-label": "Projects" });
+app.append(header, workEl, galleryEl);
 
 codeToggle.onclick = () => codePanel.classList.toggle("open");
-nameBtn.onclick = () =>
-  openProjects({
-    current: project,
-    sync: syncNow,
-    open: async (p) => { await loadProject(p); },
-    create: async (p) => { await store.put(p); await loadProject(p); },
-  });
 exportBtn.onclick = () => {
   if (!lastGood) return;
-  openExport({ project, result: lastGood, onVersion: () => scheduleSave() });
+  const v = activeVar();
+  openExport({ project, result: lastGood, variant: v && !differs(project, v) ? v.name : undefined, onVersion: () => scheduleSave() });
+};
+
+// ------------------------------------------------------------------ projects gallery and studio
+let mode: "gallery" | "studio" = localStorage.getItem("appls.mode") === "gallery" ? "gallery" : "studio";
+function setMode(m: "gallery" | "studio") {
+  if (m === "gallery" && playing) pause();
+  mode = m;
+  localStorage.setItem("appls.mode", m);
+  modeBtns.gallery.classList.toggle("on", m === "gallery");
+  modeBtns.studio.classList.toggle("on", m === "studio");
+  for (const e of studioOnly) e.style.display = m === "studio" ? "" : "none";
+  for (const e of galleryOnly) e.style.display = m === "gallery" ? "" : "none";
+  workEl.style.display = m === "studio" ? "" : "none";
+  galleryEl.style.display = m === "gallery" ? "" : "none";
+  if (m === "gallery") showGallery();
+  else { resizeCanvas(); requestDraw(); }
+}
+async function showGallery() {
+  // make sure the open project's latest thumbnail and name are in the gallery
+  if (project && savePending) await saveNow();
+  await renderGallery(galleryEl, {
+    currentId: () => project.id,
+    open: async (p, variationId) => {
+      if (p.id !== project.id) await loadProject((await store.get(p.id)) ?? p);
+      if (variationId) await chooseVariation(variationId);
+      setMode("studio");
+    },
+    changed: (p) => {
+      if (p && p.id === project.id) { project.name = p.name; project.sync = p.sync; nameInput.value = p.name; sizeName(); }
+      if (p?.sync?.dirty) schedulePushAll();
+    },
+  });
+}
+newBtn.onclick = () => openNewProject({ create: async (p) => { await store.put(p); await loadProject(p); setMode("studio"); } });
+syncBtn.onclick = () => openSync({ sync: syncNow, done: () => { if (mode === "gallery") showGallery(); } });
+
+function sizeName() { nameInput.style.width = `${Math.min(28, Math.max(6, nameInput.value.length + 1))}ch`; }
+nameInput.oninput = sizeName;
+nameInput.onkeydown = (e: KeyboardEvent) => {
+  if (e.key === "Enter") nameInput.blur();
+  if (e.key === "Escape") { nameInput.value = project.name; nameInput.blur(); }
+};
+nameInput.onchange = () => {
+  if (!nameInput.value.trim()) { nameInput.value = project.name; sizeName(); return; }
+  renameProject(project, nameInput.value);
+  nameInput.value = project.name;
+  sizeName();
+  scheduleSave();
 };
 
 // ------------------------------------------------------------------ preview
@@ -323,10 +383,10 @@ function setTrack(t: Track) {
 }
 function renderInspector() {
   const t = project.track ?? "plot";
-  if (t === "plot") inspector.replaceChildren(paramsSec, seedSec, presetsSec, layersSec, assetsSec, plotSec);
+  if (t === "plot") inspector.replaceChildren(paramsSec, seedSec, varsSec, layersSec, assetsSec, plotSec);
   else if (t === "print") {
     renderPrint();
-    inspector.replaceChildren(printSec, paramsSec, seedSec, presetsSec, assetsSec);
+    inspector.replaceChildren(printSec, paramsSec, seedSec, varsSec, assetsSec);
   } else {
     renderAnimPanel(animSec, animSettings(), (rebuild) => {
       if (playing) pause();
@@ -334,7 +394,7 @@ function renderInspector() {
       else prepareScore();
       scheduleSave();
     });
-    inspector.replaceChildren(animSec, paramsSec, seedSec, assetsSec);
+    inspector.replaceChildren(animSec, paramsSec, seedSec, varsSec, assetsSec);
   }
 }
 function renderPrint() {
@@ -535,7 +595,6 @@ function renderParams() {
       input.oninput = () => {
         project.params[d.name] = parseFloat(input.value);
         val.textContent = fmtNum(parseFloat(input.value), d);
-        project.activePreset = undefined;
         run();
         scheduleSave();
       };
@@ -583,10 +642,8 @@ function renderSeed() {
   rnd.onclick = () => {
     project.seed = Math.floor(Math.random() * 10000);
     input.value = String(project.seed);
-    project.activePreset = undefined;
     run();
     scheduleSave();
-    renderPresets();
   };
   clear(seedSec).append(
     h("span", { class: "label" }, "Seed"),
@@ -594,42 +651,89 @@ function renderSeed() {
   );
 }
 
-function renderPresets() {
-  clear(presetsSec).append(h("span", { class: "label" }, "Presets"));
-  for (const p of project.presets ?? []) {
-    const del = h("span", { class: "x", role: "button", "aria-label": `Delete ${p.name}` }, "×");
-    const b = h("button", { class: "preset" + (project.activePreset === p.name ? " on" : "") }, [
-      h("span", {}, p.name),
-      h("span", { style: "display:flex;gap:6px;align-items:center" }, [h("span", { class: "mono muted" }, `seed ${p.seed}`), del]),
-    ]);
-    b.onclick = (e) => {
-      if (e.target === del) {
-        if (!confirm(`Delete preset “${p.name}”?`)) return;
-        project.presets = project.presets!.filter((q) => q !== p);
-      } else {
-        project.params = { ...p.params };
-        project.seed = p.seed;
-        project.activePreset = p.name;
-        renderParams();
-        renderSeed();
-        run();
-      }
-      renderPresets();
-      scheduleSave();
-    };
-    presetsSec.append(b);
+// ---------------- variations
+function activeVar() {
+  return project.variations?.find((v) => v.id === project.activeVariation);
+}
+let varsSig = "";
+function renderVariations(force = false) {
+  const act = activeVar();
+  const modified = act ? differs(project, act) : false;
+  varLabel.textContent = act ? `/ ${act.name}${modified ? " *" : ""}` : "";
+  const sig = JSON.stringify([project.id, project.activeVariation, modified, (project.variations ?? []).map((v) => [v.id, v.name, v.updated])]);
+  if (!force && sig === varsSig) return;
+  varsSig = sig;
+  const list = project.variations ?? [];
+  clear(varsSec).append(h("div", { class: "head" }, [h("span", { class: "label" }, "Variations"), h("span", { class: "muted", style: "font-size:12px" }, list.length ? String(list.length) : "")]));
+  if (!list.length) varsSec.append(h("span", { class: "muted", style: "font-size:12px" }, "Save the current code, seed, parameters, pens and print and animation settings as a variation. Switch between them here; they stay inside this project."));
+  else {
+    const grid = h("div", { class: "vgrid" });
+    for (const v of list) {
+      const b = h("button", { class: "vcard" + (v.id === project.activeVariation ? " on" : ""), title: v.name }, [
+        v.thumb ? h("img", { src: v.thumb, alt: "", style: `aspect-ratio:${project.sheet.w} / ${project.sheet.h}` }) : h("div", { class: "ph", style: `aspect-ratio:${project.sheet.w} / ${project.sheet.h}` }),
+        h("span", {}, v.name + (v.id === project.activeVariation && modified ? " *" : "")),
+      ]);
+      b.onclick = () => chooseVariation(v.id);
+      grid.append(b);
+    }
+    varsSec.append(grid);
   }
-  const save = h("button", { class: "btn", style: "border-style:dashed;color:#A29E96" }, "Save current as preset");
+  if (act) {
+    const upd = h("button", { class: "btn small" }, "Update");
+    (upd as HTMLButtonElement).disabled = !modified;
+    upd.title = "Save the current state into this variation";
+    upd.onclick = () => { updateFrom(act, project, makeThumb()); scheduleSave(); renderVariations(true); };
+    const ren = h("button", { class: "btn small" }, "Rename");
+    ren.onclick = () => {
+      const n = prompt("Variation name", act.name);
+      if (!n?.trim()) return;
+      act.name = n.trim();
+      act.updated = Date.now();
+      scheduleSave();
+      renderVariations(true);
+    };
+    const del = h("button", { class: "btn small" }, "Delete");
+    del.onclick = () => {
+      if (!confirm(`Delete variation “${act.name}”? The current drawing stays as it is.`)) return;
+      project.variations = list.filter((v) => v !== act);
+      project.activeVariation = undefined;
+      scheduleSave();
+      renderVariations(true);
+    };
+    varsSec.append(h("div", { class: "vacts" }, [h("span", { class: "muted", style: "font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }, modified ? "Changed since saved" : act.name), upd, ren, del]));
+  }
+  const save = h("button", { class: "btn", style: "border-style:dashed;color:#A29E96" }, act && modified ? "Save as new variation" : "Save current as variation");
   save.onclick = () => {
-    const name = prompt("Preset name", `Preset ${(project.presets?.length ?? 0) + 1}`);
-    if (!name) return;
-    project.presets = (project.presets ?? []).filter((q) => q.name !== name);
-    project.presets.push({ name, seed: project.seed, params: { ...project.params } });
-    project.activePreset = name;
-    renderPresets();
+    const v = snapshot(project, nextName(project), makeThumb());
+    project.variations = [...list, v];
+    project.activeVariation = v.id;
+    scheduleSave();
+    renderVariations(true);
+  };
+  varsSec.append(save);
+}
+
+/** Switch to a variation. If it was saved with different code, ask whether to bring that code back. */
+async function chooseVariation(id: string) {
+  const v = project.variations?.find((x) => x.id === id);
+  if (!v) return;
+  const go = async (withCode: boolean) => {
+    if (playing) pause();
+    applyVariation(project, v, withCode);
+    await loadProject(project, true);
+    if (!v.thumb && withCode) { v.thumb = makeThumb(); }
     scheduleSave();
   };
-  presetsSec.append(save);
+  if (v.code === project.code) return go(true);
+  const body = h("div", { class: "body" }, [
+    h("p", { style: "margin:0;max-width:440px" }, `“${v.name}” was saved with different code from the current sketch.`),
+    h("p", { class: "muted", style: "margin:0;max-width:440px;font-size:12px" }, "Use its code to get it back exactly as it was, or keep the current code and apply only its seed, parameters, pens and settings."),
+  ]);
+  const keep = h("button", { class: "btn" }, "Keep current code");
+  const use = h("button", { class: "btn primary" }, "Use its code");
+  const { close } = overlay("Different code", body, h("div", { class: "foot" }, [h("span", { class: "spacer" }), keep, use]));
+  keep.onclick = () => { close(); go(false); };
+  use.onclick = () => { close(); go(true); };
 }
 
 function renderLayers() {
@@ -692,15 +796,21 @@ function renderPlotSettings() {
 let saveTimer = 0;
 function scheduleSave() {
   statusEl.textContent = "Saving…";
+  renderVariations();
   clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(async () => {
-    project.updated = Date.now();
-    project.thumb = makeThumb();
-    if (getConfig()) project.sync = { ...(project.sync ?? {}), dirty: true };
-    await store.put(project);
-    statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
-    schedulePush();
-  }, 700);
+  savePending = true;
+  saveTimer = window.setTimeout(saveNow, 700);
+}
+let savePending = false;
+async function saveNow() {
+  clearTimeout(saveTimer);
+  savePending = false;
+  project.updated = Date.now();
+  project.thumb = makeThumb();
+  if (getConfig()) project.sync = { ...(project.sync ?? {}), dirty: true };
+  await store.put(project);
+  statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
+  schedulePush();
 }
 
 let pushTimer = 0;
@@ -726,6 +836,24 @@ function schedulePush() {
   }, 6000);
 }
 
+let pushAllTimer = 0;
+function schedulePushAll() {
+  const cfg = getConfig();
+  if (!cfg) return;
+  clearTimeout(pushAllTimer);
+  pushAllTimer = window.setTimeout(() => pushDirty().catch((e) => console.warn(e)), 3000);
+}
+/** Push every project with unsynced changes (e.g. renamed in the gallery). */
+async function pushDirty() {
+  const cfg = getConfig();
+  if (!cfg || !navigator.onLine) return;
+  for (const p of await store.list()) {
+    if (p.id === project.id || !(p.sync?.dirty || p.sync?.renameFrom)) continue;
+    await pushProject(cfg, p);
+    await store.put(p);
+  }
+}
+
 export async function syncNow(): Promise<string> {
   const cfg = getConfig();
   if (!cfg) return "GitHub sync is not set up";
@@ -738,34 +866,37 @@ export async function syncNow(): Promise<string> {
     await pushProject(cfg, project);
     await store.put(project);
   }
+  await pushDirty();
   return `Synced · ${r.added} new, ${r.updated} updated${r.conflicts ? `, ${r.conflicts} kept as copies` : ""}`;
 }
 
 function makeThumb(): string | undefined {
   if (!lastGood) return project.thumb;
   const s = project.sheet;
-  const k = 200 / Math.max(s.w, s.h);
+  const k = 480 / Math.max(s.w, s.h);
   const c = document.createElement("canvas");
   c.width = Math.round(s.w * k);
   c.height = Math.round(s.h * k);
   drawSheet(c.getContext("2d")!, s, lastGood.layers, { scale: k, ox: 0, oy: 0 }, { minWidthPx: 0.5 });
-  return c.toDataURL("image/jpeg", 0.8);
+  return c.toDataURL("image/jpeg", 0.78);
 }
 
-async function loadProject(p: Project) {
+async function loadProject(p: Project, keepView = false) {
+  if (migratePresets(p)) await store.put(p);
   project = p;
   localStorage.setItem("appls.current", p.id);
   lastGood = null;
   result = null;
   paramSig = "";
-  nameBtn.textContent = p.name;
+  nameInput.value = p.name;
+  sizeName();
   const fmt = p.format && p.format !== "Custom" ? `${p.format} · ` : "";
   sheetLabel.textContent = `${fmt}${p.sheet.w} × ${p.sheet.h} mm · margin ${p.sheet.margin} mm`;
   if (editor) setCode(editor, p.code);
   else editor = createEditor(editorHost, p.code, (code) => { project.code = code; debouncedRun(); scheduleSave(); });
   renderParams();
   renderSeed();
-  renderPresets();
+  renderVariations(true);
   renderLayers();
   renderPlotSettings();
   painter = null;
@@ -776,7 +907,7 @@ async function loadProject(p: Project) {
   renderInspector();
   statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
   resizeCanvas();
-  fit();
+  if (!keepView) fit();
   await loadAssets();
   await run();
   renderInspector();
@@ -931,6 +1062,7 @@ window.addEventListener("drop", (e) => {
     await store.put(p);
   }
   await loadProject(p);
+  setMode(mode);
   if (getConfig() && navigator.onLine) syncNow().then((m) => (statusEl.textContent = m)).catch(() => (statusEl.textContent = "Saved · sync failed"));
   window.addEventListener("online", () => { statusEl.textContent = "Saved · online"; schedulePush(); });
   window.addEventListener("offline", () => (statusEl.textContent = "Saved · offline"));

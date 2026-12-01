@@ -1,5 +1,5 @@
 // GitHub sync of projects to a private repo (default wojtkiewicz-michal/appls-projects).
-// Each project is a readable folder: projects/<yyyy-mm>_<name>/project.json, sketch.ts, thumb.jpg
+// Each project is a readable folder: projects/<yyyy-mm>_<name>/project.json, sketch.ts, thumb.jpg, assets/, variations/
 // sketch.ts is the source of truth for code, so Claude can edit sketches directly in the repo.
 import type { Project } from "./model";
 import { assetStore, slug, store } from "./store";
@@ -60,8 +60,21 @@ export function folderFor(p: Project): string {
 
 function jsonOf(p: Project): string {
   const { code: _c, thumb: _t, sync: _s, ...rest } = p;
+  // variation thumbnails are stored as files next to project.json
+  if (rest.variations) rest.variations = rest.variations.map(({ thumb: _vt, ...v }) => v);
   return JSON.stringify(rest, null, 2) + "\n";
 }
+
+/** Git blob id computed locally, so unchanged files are not uploaded again. */
+async function gitSha(bytes: Uint8Array): Promise<string> {
+  const head = enc.encode(`blob ${bytes.length}\0`);
+  const all = new Uint8Array(head.length + bytes.length);
+  all.set(head);
+  all.set(bytes, head.length);
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-1", all));
+  return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const jpegBytes = (dataUrl?: string) => (dataUrl?.startsWith("data:image/jpeg;base64,") ? unb64(dataUrl.split(",")[1]) : null);
 
 async function headTree(c: SyncConfig) {
   const ref = await api<{ object: { sha: string } }>(c, `/git/ref/heads/${c.branch}`);
@@ -84,7 +97,21 @@ export async function pushProject(c: SyncConfig, p: Project): Promise<void> {
     { path: `${base}/project.json`, mode: "100644", type: "blob", sha: jsonSha },
     { path: `${base}/sketch.ts`, mode: "100644", type: "blob", sha: codeSha },
   ];
-  if (p.thumb?.startsWith("data:image/jpeg;base64,")) tree.push({ path: `${base}/thumb.jpg`, mode: "100644", type: "blob", sha: await blob(c, unb64(p.thumb.split(",")[1])) });
+  const first = await headTree(c);
+  const known = new Set((await api<{ tree: { sha: string }[] }>(c, `/git/trees/${first.treeSha}?recursive=1`)).tree.map((e) => e.sha));
+  const file = async (path: string, bytes: Uint8Array) => {
+    const sha = await gitSha(bytes);
+    tree.push({ path, mode: "100644", type: "blob", sha: known.has(sha) ? sha : await blob(c, bytes) });
+  };
+  const tb = jpegBytes(p.thumb);
+  if (tb) await file(`${base}/thumb.jpg`, tb);
+  const vpaths = new Set<string>();
+  for (const v of p.variations ?? []) {
+    const vb = jpegBytes(v.thumb);
+    if (!vb) continue;
+    vpaths.add(`${base}/variations/${v.id}.jpg`);
+    await file(`${base}/variations/${v.id}.jpg`, vb);
+  }
   // assets: upload new or changed files, remove files deleted in the app
   const recs = await assetStore.list(p.id);
   const uploaded: { key: string; sha: string }[] = [];
@@ -96,14 +123,19 @@ export async function pushProject(c: SyncConfig, p: Project): Promise<void> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const head = await headTree(c);
     const remote = await api<{ tree: { path: string; type: string }[] }>(c, `/git/trees/${head.treeSha}?recursive=1`);
+    const old = p.sync?.renameFrom && p.sync.renameFrom !== folder ? `projects/${p.sync.renameFrom}/` : null;
     const deletions = remote.tree
-      .filter((e) => e.type === "blob" && e.path.startsWith(`${base}/assets/`) && !recs.some((r) => `${base}/assets/${r.name}` === e.path))
+      .filter((e) => e.type === "blob" && (
+        (old && e.path.startsWith(old)) ||
+        (e.path.startsWith(`${base}/assets/`) && !recs.some((r) => `${base}/assets/${r.name}` === e.path)) ||
+        (e.path.startsWith(`${base}/variations/`) && !vpaths.has(e.path))))
       .map((e) => ({ path: e.path, mode: "100644", type: "blob", sha: null }));
     const t = await api<{ sha: string }>(c, "/git/trees", { method: "POST", body: JSON.stringify({ base_tree: head.treeSha, tree: [...tree, ...deletions] }) });
-    const commit = await api<{ sha: string }>(c, "/git/commits", { method: "POST", body: JSON.stringify({ message: `Update ${p.name}`, tree: t.sha, parents: [head.commitSha] }) });
+    const message = old ? `Rename ${p.sync!.renameFrom} to ${folder}` : `Update ${p.name}`;
+    const commit = await api<{ sha: string }>(c, "/git/commits", { method: "POST", body: JSON.stringify({ message, tree: t.sha, parents: [head.commitSha] }) });
     try {
       await api(c, `/git/refs/heads/${c.branch}`, { method: "PATCH", body: JSON.stringify({ sha: commit.sha }) });
-      p.sync = { ...(p.sync ?? {}), path: folder, jsonSha, codeSha, codeHash: hashCode(p.code), dirty: false, lastSync: Date.now() };
+      p.sync = { ...(p.sync ?? {}), path: folder, jsonSha, codeSha, codeHash: hashCode(p.code), dirty: false, lastSync: Date.now(), renameFrom: undefined };
       for (const u of uploaded) {
         const r = recs.find((x) => x.key === u.key);
         if (r) await assetStore.put({ ...r, sha: u.sha });
@@ -126,8 +158,15 @@ export async function pullAll(c: SyncConfig): Promise<PullResult> {
   const res: PullResult = { added: 0, updated: 0, conflicts: 0 };
   const head = await headTree(c);
   const tree = await api<{ tree: { path: string; sha: string; type: string }[] }>(c, `/git/trees/${head.treeSha}?recursive=1`);
-  const folders = new Map<string, { json?: string; code?: string; thumb?: string; assets?: { name: string; sha: string }[] }>();
+  const folders = new Map<string, { json?: string; code?: string; thumb?: string; assets?: { name: string; sha: string }[]; vthumbs?: Map<string, string> }>();
   for (const e of tree.tree) {
+    const vm = e.type === "blob" && e.path.match(/^projects\/([^/]+)\/variations\/([^/]+)\.jpg$/);
+    if (vm) {
+      const f = folders.get(vm[1]) ?? {};
+      (f.vthumbs ??= new Map()).set(vm[2], e.sha);
+      folders.set(vm[1], f);
+      continue;
+    }
     const am = e.type === "blob" && e.path.match(/^projects\/([^/]+)\/assets\/([^/]+)$/);
     if (am) {
       const f = folders.get(am[1]) ?? {};
@@ -147,12 +186,23 @@ export async function pullAll(c: SyncConfig): Promise<PullResult> {
   const text = async (sha: string) => dec.decode(unb64((await api<{ content: string }>(c, `/git/blobs/${sha}`)).content));
   for (const [folder, f] of folders) {
     if (!f.json || !f.code) continue;
-    const mine = local.find((p) => p.sync?.path === folder);
+    let mine = local.find((p) => p.sync?.path === folder);
     if (mine && !mine.sync?.dirty) await syncAssets(c, mine.id, f.assets ?? []);
     if (mine && mine.sync?.jsonSha === f.json && mine.sync?.codeSha === f.code) continue;
     const remote = JSON.parse(await text(f.json)) as Project;
     remote.code = await text(f.code);
-    if (f.thumb) remote.thumb = "data:image/jpeg;base64," + (await api<{ content: string }>(c, `/git/blobs/${f.thumb}`)).content.replace(/\n/g, "");
+    const jpeg = async (sha: string) => "data:image/jpeg;base64," + (await api<{ content: string }>(c, `/git/blobs/${sha}`)).content.replace(/\n/g, "");
+    if (f.thumb) remote.thumb = await jpeg(f.thumb);
+    for (const v of remote.variations ?? []) {
+      const sha = f.vthumbs?.get(v.id);
+      if (sha) v.thumb = await jpeg(sha);
+    }
+    // renamed on another device: same project id, its old folder is gone
+    let moved = false;
+    if (!mine) {
+      mine = local.find((p) => p.id === remote.id && !!p.sync?.path && p.sync.path !== folder && !folders.has(p.sync.path));
+      moved = !!mine;
+    }
     remote.sync = { path: folder, jsonSha: f.json, codeSha: f.code, codeHash: hashCode(remote.code), dirty: false, lastSync: Date.now() };
     if (!mine) {
       const byId = local.find((p) => p.id === remote.id);
@@ -162,6 +212,7 @@ export async function pullAll(c: SyncConfig): Promise<PullResult> {
       res.added++;
     } else if (!mine.sync?.dirty) {
       await store.put({ ...remote, id: mine.id });
+      if (moved) await syncAssets(c, mine.id, f.assets ?? []);
       res.updated++;
     } else {
       const copyId = crypto.randomUUID();

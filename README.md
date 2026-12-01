@@ -15,7 +15,11 @@ Sound: five themes (Phase Garden, Circuit Weather, Slow Bloom, Felt and Circuit,
 
 Export (only ticked files): plot SVG (all pens or one file per pen, optional optimisation: join, de-duplicate, sort); master raster JPEG/PNG at 150 to 400 dpi as one file with brushes or plain pens, sRGB profile; preview JPEG; video 1080 × 1920, 1080 × 1350 or 2160 × 3840 with sound; soundtrack WAV.
 
-Projects: stored on the device, offline; optional GitHub sync to a private repo (Projects › GitHub sync, needs a fine-grained token with Contents read/write on that repo). Each project is a readable folder `projects/<yyyy-mm>_<name>/` with `project.json`, `sketch.ts`, `thumb.jpg`; edits to `sketch.ts` in the repo arrive in the app.
+Projects and Studio (switch at the top left): **Projects** is a full-window gallery of all projects, newest first, with each project's variations; open a project or jump straight into one of its variations, rename, duplicate (assets included) or delete. **Studio** is the workspace; click the project name in the header to rename it.
+
+Variations (inspector › Variations): saved states inside one project, so variants of a sketch don't become separate projects. Each keeps code, seed, parameters, pens, print and animation settings and a thumbnail. Click one to switch; `*` marks changes since it was saved (Update to overwrite, or Save as new variation). If a variation was saved with different code, the app asks whether to restore its code or keep the current code and apply only its settings. Exports from an unchanged variation carry its name in the file names. Old presets become variations automatically.
+
+Storage: on the device, offline; optional GitHub sync to a private repo (Projects › GitHub sync, needs a fine-grained token with Contents read/write on that repo). Each project is a readable folder `projects/<yyyy-mm>_<name>/` with `project.json` (variations included), `sketch.ts`, `thumb.jpg`, `assets/` and `variations/<id>.jpg`; edits to `sketch.ts` in the repo arrive in the app. Renaming a project moves its folder on the next sync.
 
 In code: `s.layer('Ink', { brush: 'wc-wash' })` sets a brush; `layer.add(path, { key, color })` sets a per-path animation key and colour.
 

@@ -26,7 +26,7 @@ const DEFAULTS: Opts = {
   optimise: true, look: "Brushes", masterFormat: "JPEG", dpi: "300", previewEdge: "3000 px", videoSize: "1080 × 1920",
 };
 
-export function openExport(o: { project: Project; result: SketchResult; onVersion: () => void }) {
+export function openExport(o: { project: Project; result: SketchResult; variant?: string; onVersion: () => void }) {
   const stored = JSON.parse(localStorage.getItem("appls.export2") || "{}");
   const opts: Opts = { ...DEFAULTS, ...stored, files: { ...DEFAULTS.files, ...(stored.files ?? {}) } };
   const persist = () => localStorage.setItem("appls.export2", JSON.stringify(opts));
@@ -126,7 +126,7 @@ export function openExport(o: { project: Project; result: SketchResult; onVersio
     const s = slug(p.name);
     const folder = `${new Date(p.created).toISOString().slice(0, 7)}_${s}`;
     const dirs = (kind: string) => ["projects", folder, "exports", kind];
-    const base = `${date}_${s}`;
+    const base = o.variant ? `${date}_${s}_${slug(o.variant)}` : `${date}_${s}`;
     ctrl = new AbortController();
     const signal = ctrl.signal;
     (go as HTMLButtonElement).disabled = true;

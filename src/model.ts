@@ -81,8 +81,10 @@ export interface Project {
   sheet: SheetSpec;
   styles: Record<string, Partial<LayerStyle>>; // per-layer overrides set in the UI
   thumb?: string; // small data URL
-  presets?: Preset[];
+  presets?: Preset[]; // legacy, migrated to variations on load
   activePreset?: string;
+  variations?: Variation[];
+  activeVariation?: string; // id
   exportVersion?: number;
   format?: string; // e.g. "A1"
   track?: Track;
@@ -137,6 +139,22 @@ export interface SyncState {
   codeHash?: string; // hash of code at last sync
   dirty?: boolean;
   lastSync?: number;
+  renameFrom?: string; // previous folder, removed on the next push after a rename
+}
+
+/** A saved state of a project: code, seed, parameters, pens, print and animation settings. */
+export interface Variation {
+  id: string;
+  name: string;
+  created: number;
+  updated: number;
+  code: string;
+  seed: number;
+  params: Record<string, ParamValue>;
+  styles: Record<string, Partial<LayerStyle>>;
+  print?: PrintSettings;
+  anim?: AnimSettings;
+  thumb?: string; // small JPEG data URL (synced as variations/<id>.jpg)
 }
 
 export interface Preset {
