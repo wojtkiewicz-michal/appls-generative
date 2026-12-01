@@ -49,3 +49,33 @@ export function chips<T extends string>(items: T[], value: T, onChange: (v: T) =
   draw(value);
   return wrap;
 }
+
+export function slider(label: string, value: number, min: number, max: number, step: number, fmt: (v: number) => string, onInput: (v: number) => void): HTMLElement {
+  const val = h("span", { class: "val" }, fmt(value));
+  const input = h("input", { type: "range", min: String(min), max: String(max), step: String(step) }) as HTMLInputElement;
+  input.value = String(value);
+  input.oninput = () => {
+    const v = parseFloat(input.value);
+    val.textContent = fmt(v);
+    onInput(v);
+  };
+  return h("label", { class: "param" }, [h("span", { class: "row" }, [h("span", {}, label), val]), input]);
+}
+
+export function select(options: [string, string][], value: string, onChange: (v: string) => void, label = ""): HTMLSelectElement {
+  const s = h("select", { class: "field", "aria-label": label }) as HTMLSelectElement;
+  for (const [v, t] of options) {
+    const o = h("option", { value: v }, t) as HTMLOptionElement;
+    if (v === value) o.selected = true;
+    s.append(o);
+  }
+  s.onchange = () => onChange(s.value);
+  return s;
+}
+
+export function toggle(label: string, value: boolean, onChange: (v: boolean) => void): HTMLElement {
+  const cb = h("input", { type: "checkbox" }) as HTMLInputElement;
+  cb.checked = value;
+  cb.onchange = () => onChange(cb.checked);
+  return h("label", { class: "toggle" }, [cb, h("span", {}, label)]);
+}

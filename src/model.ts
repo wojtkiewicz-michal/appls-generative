@@ -11,6 +11,9 @@ export interface LayerStyle {
 export interface LayerData extends LayerStyle {
   name: string;
   paths: Polyline[];
+  keys?: (number | undefined)[]; // optional per-path animation keys from code
+  colors?: (string | undefined)[]; // optional per-path colours from code
+  brush?: string; // brush id set in code
 }
 
 export type ParamValue = number | boolean | string;
@@ -57,6 +60,57 @@ export interface Project {
   activePreset?: string;
   exportVersion?: number;
   format?: string; // e.g. "A1"
+  track?: Track;
+  anim?: AnimSettings;
+  print?: PrintSettings;
+  sync?: SyncState;
+}
+
+export type Track = "plot" | "print" | "animate";
+
+export type OrderKind = "code" | "plot" | "sweep" | "radial-out" | "radial-in" | "growth" | "multiseed" | "length" | "pen" | "shuffled" | "custom";
+export type Reveal = "appear" | "fade" | "draw" | "middle" | "wipe" | "build";
+
+export interface AnimSettings {
+  order: OrderKind;
+  angle: number; // degrees, for sweep and wipe
+  seedPoints: number; // for multi-seed
+  orderSeed: number;
+  reverse: boolean; // e.g. long to short, radial in
+  reveal: Reveal;
+  length: number; // seconds of drawing
+  overlap: number; // 0..0.95
+  hold: number; // seconds on the finished piece
+  framing: "fit" | "fill";
+  theme: string;
+  pace: number; // 0..1
+  coupling: number; // 0..1
+  legibility: number; // 0..1
+  musicSeed: number;
+  sound: boolean;
+  brushes: boolean; // render with print-track brushes
+}
+
+export interface ColourMode {
+  mode: "single" | "palette" | "code";
+  palette?: string; // palette id
+  dist?: "curve" | "position" | "length";
+  seed?: number;
+}
+
+export interface PrintSettings {
+  brush: Record<string, string>; // layer -> brush id
+  colour: Record<string, ColourMode>; // layer -> colour mode
+  custom: Record<string, Record<string, number>>; // brush id -> parameter overrides
+}
+
+export interface SyncState {
+  path?: string; // folder in appls-projects
+  codeSha?: string;
+  jsonSha?: string;
+  codeHash?: string; // hash of code at last sync
+  dirty?: boolean;
+  lastSync?: number;
 }
 
 export interface Preset {
@@ -75,4 +129,10 @@ export const FORMATS: Record<string, [number, number]> = {
   "9:16": [270, 480],
   "4:5": [320, 400],
   "1:1": [400, 400],
+};
+
+export const DEFAULT_ANIM: AnimSettings = {
+  order: "multiseed", angle: 90, seedPoints: 5, orderSeed: 731, reverse: false, reveal: "draw",
+  length: 28, overlap: 0.65, hold: 2, framing: "fit", theme: "slow-bloom", pace: 0.35, coupling: 0.35,
+  legibility: 0.25, musicSeed: 5520, sound: true, brushes: false,
 };

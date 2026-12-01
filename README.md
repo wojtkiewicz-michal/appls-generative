@@ -4,24 +4,20 @@ Personal creative-coding app for generative artworks: pen plots (iDraw H A1), gi
 
 App: https://wojtkiewicz-michal.github.io/appls-generative/
 
-## Status: G1 feasibility build
+## What it does
 
-Working now
-- Projects stored on the device (IndexedDB), autosaved, with thumbnails, duplicate and delete
-- New project: A5 to A0, 9:16, 4:5, 1:1 or custom mm, orientation, margin, paper colour, starter template
-- Code editor (TypeScript), sketches run in a worker; endless loops are stopped after 8 s
-- `param()` in code creates sliders, toggles and colour pickers; seed and presets
-- Layers and pens: colour and nib width per pen
-- Plot estimate for what is on screen (greedy path order), per pen, with editable plotter speeds
-- Export only the files you tick:
-  - Plot SVG in mm, one numbered Inkscape layer per pen (iDraw extension)
-  - Master raster JPEG or PNG at 150/200/300 dpi as one file (A1 at 300 dpi = 7016 × 9933 px), sRGB profile embedded
-  - Preview JPEG, 3000 or 2048 px long edge
-  - Video 9:16, 1080 × 1920 or 2160 × 3840, 10/20/30 s, drawing order Multi-seed / Code / Sweep / By length, fit or fill, with the "Slow Bloom" soundtrack
-- On PC (Chrome/Edge) you can choose an exports folder; files are written to `projects/<project>/exports/<plot|print|video>/`
-- Works offline after the first visit
+Tracks (switch at the top)
+- **Plot**: exactly what the plotter draws. Brushes become real lines (hand-drawn wobble, dashes, contour-hatched width profiles, dry-brush bristles); every colour becomes its own pen layer. Plot time for what is on screen, per pen.
+- **Print**: simulated media for giclée prints: 55 brushes (line weights, dashes, hand-drawn, modulated and one-sided, dry media and charcoal, sumi ink, watercolour with calm or lively blooms), brush gallery with live swatches and a parameter editor, colour per layer: single, palette (random per curve, by position, by length, seeded) or from code, palette generator (complementary, split, triadic, analogous).
+- **Animate**: 9:16 preview with play, pause and scrub, with sound. 10 drawing orders (code, plot, sweep at any angle, radial out/in, growth, multi-seed, by length, by pen, shuffled, custom key from code), 6 reveals (appear, fade, draw on, from middle, wipe, ink build-up), length, overlap, hold, fit sheet or fill frame, optional print brushes.
 
-Later gates: GitHub sync of projects (G2), plot optimisation (G3), brushes and print track (G4), full animation and five sound themes (G5).
+Sound: five themes (Phase Garden, Circuit Weather, Slow Bloom, Felt and Circuit, Late Room). Minimal and abstract; fragments shaped by the drawing, legible phrases only at convergence moments; it begins with the first mark, resolves on the last strokes, then the hold lets it decay. Pace, coupling, melody at convergence, music seed.
+
+Export (only ticked files): plot SVG (all pens or one file per pen, optional optimisation: join, de-duplicate, sort); master raster JPEG/PNG at 150 to 400 dpi as one file with brushes or plain pens, sRGB profile; preview JPEG; video 1080 × 1920, 1080 × 1350 or 2160 × 3840 with sound; soundtrack WAV.
+
+Projects: stored on the device, offline; optional GitHub sync to a private repo (Projects › GitHub sync, needs a fine-grained token with Contents read/write on that repo). Each project is a readable folder `projects/<yyyy-mm>_<name>/` with `project.json`, `sketch.ts`, `thumb.jpg`; edits to `sketch.ts` in the repo arrive in the app.
+
+In code: `s.layer('Ink', { brush: 'wc-wash' })` sets a brush; `layer.add(path, { key, color })` sets a per-path animation key and colour.
 
 ## Sketch API (module `appls`)
 
@@ -41,7 +37,7 @@ export default sketch({ layers: { Ink: { color: '#1c1b19', width: 0.3 } } }, (s)
 - `list` (Grasshopper-style): range, divide, series, remap, longest, shortest, cross
 - `field.angle(noise, { scale, curl, octaves })`, `trace.line(...)`, `trace.even(field, bounds, { separation, step })`
 
-## G1 test checklist
+## Test checklist
 
 iPad Pro (Safari)
 1. Open the app URL, tap Share › Add to Home Screen, open APPLS from the Home Screen.

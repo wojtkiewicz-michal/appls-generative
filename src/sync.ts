@@ -1,0 +1,151 @@
+// GitHub sync of projects to a private repo (default wojtkiewicz-michal/appls-projects).
+// Each project is a readable folder: projects/<yyyy-mm>_<name>/project.json, sketch.ts, thumb.jpg
+// sketch.ts is the source of truth for code, so Claude can edit sketches directly in the repo.
+import type { Project } from "./model";
+import { slug, store } from "./store";
+
+export interface SyncConfig {
+  token: string;
+  repo: string; // owner/name
+  branch: string;
+}
+
+const KEY = "appls.github";
+export function getConfig(): SyncConfig | null {
+  try {
+    const c = JSON.parse(localStorage.getItem(KEY) || "null");
+    return c?.token && c?.repo ? { branch: "main", ...c } : null;
+  } catch {
+    return null;
+  }
+}
+export function setConfig(c: SyncConfig | null) {
+  if (c) localStorage.setItem(KEY, JSON.stringify(c));
+  else localStorage.removeItem(KEY);
+}
+
+async function api<T>(c: SyncConfig, path: string, init: RequestInit = {}): Promise<T> {
+  const r = await fetch(`https://api.github.com/repos/${c.repo}${path}`, {
+    ...init,
+    headers: { Authorization: `Bearer ${c.token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", ...(init.body ? { "Content-Type": "application/json" } : {}) },
+  });
+  if (!r.ok) {
+    const msg = await r.text().catch(() => "");
+    throw new Error(`GitHub ${r.status}: ${msg.slice(0, 160)}`);
+  }
+  return r.status === 204 ? (undefined as T) : r.json();
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+function b64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function unb64(s: string): Uint8Array {
+  return Uint8Array.from(atob(s.replace(/\n/g, "")), (c) => c.charCodeAt(0));
+}
+
+export function hashCode(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(16);
+}
+
+export function folderFor(p: Project): string {
+  return p.sync?.path ?? `${new Date(p.created).toISOString().slice(0, 7)}_${slug(p.name)}`;
+}
+
+function jsonOf(p: Project): string {
+  const { code: _c, thumb: _t, sync: _s, ...rest } = p;
+  return JSON.stringify(rest, null, 2) + "\n";
+}
+
+async function headTree(c: SyncConfig) {
+  const ref = await api<{ object: { sha: string } }>(c, `/git/ref/heads/${c.branch}`);
+  const commit = await api<{ tree: { sha: string } }>(c, `/git/commits/${ref.object.sha}`);
+  return { commitSha: ref.object.sha, treeSha: commit.tree.sha };
+}
+
+async function blob(c: SyncConfig, content: Uint8Array): Promise<string> {
+  const r = await api<{ sha: string }>(c, "/git/blobs", { method: "POST", body: JSON.stringify({ content: b64(content), encoding: "base64" }) });
+  return r.sha;
+}
+
+/** Commit one project (json, code, thumbnail) in a single commit. */
+export async function pushProject(c: SyncConfig, p: Project): Promise<void> {
+  const folder = folderFor(p);
+  const base = `projects/${folder}`;
+  const jsonSha = await blob(c, enc.encode(jsonOf(p)));
+  const codeSha = await blob(c, enc.encode(p.code));
+  const tree: { path: string; mode: string; type: string; sha: string }[] = [
+    { path: `${base}/project.json`, mode: "100644", type: "blob", sha: jsonSha },
+    { path: `${base}/sketch.ts`, mode: "100644", type: "blob", sha: codeSha },
+  ];
+  if (p.thumb?.startsWith("data:image/jpeg;base64,")) tree.push({ path: `${base}/thumb.jpg`, mode: "100644", type: "blob", sha: await blob(c, unb64(p.thumb.split(",")[1])) });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const head = await headTree(c);
+    const t = await api<{ sha: string }>(c, "/git/trees", { method: "POST", body: JSON.stringify({ base_tree: head.treeSha, tree }) });
+    const commit = await api<{ sha: string }>(c, "/git/commits", { method: "POST", body: JSON.stringify({ message: `Update ${p.name}`, tree: t.sha, parents: [head.commitSha] }) });
+    try {
+      await api(c, `/git/refs/heads/${c.branch}`, { method: "PATCH", body: JSON.stringify({ sha: commit.sha }) });
+      p.sync = { ...(p.sync ?? {}), path: folder, jsonSha, codeSha, codeHash: hashCode(p.code), dirty: false, lastSync: Date.now() };
+      return;
+    } catch (e) {
+      if (attempt) throw e; // someone else committed meanwhile: retry once on the new head
+    }
+  }
+}
+
+export interface PullResult {
+  added: number;
+  updated: number;
+  conflicts: number;
+}
+
+/** Bring remote changes in. Local unsynced edits are never overwritten: a conflict keeps both. */
+export async function pullAll(c: SyncConfig): Promise<PullResult> {
+  const res: PullResult = { added: 0, updated: 0, conflicts: 0 };
+  const head = await headTree(c);
+  const tree = await api<{ tree: { path: string; sha: string; type: string }[] }>(c, `/git/trees/${head.treeSha}?recursive=1`);
+  const folders = new Map<string, { json?: string; code?: string; thumb?: string }>();
+  for (const e of tree.tree) {
+    const m = e.path.match(/^projects\/([^/]+)\/(project\.json|sketch\.ts|thumb\.jpg)$/);
+    if (!m) continue;
+    const f = folders.get(m[1]) ?? {};
+    if (m[2] === "project.json") f.json = e.sha;
+    else if (m[2] === "sketch.ts") f.code = e.sha;
+    else f.thumb = e.sha;
+    folders.set(m[1], f);
+  }
+  const local = await store.list();
+  const text = async (sha: string) => dec.decode(unb64((await api<{ content: string }>(c, `/git/blobs/${sha}`)).content));
+  for (const [folder, f] of folders) {
+    if (!f.json || !f.code) continue;
+    const mine = local.find((p) => p.sync?.path === folder);
+    if (mine && mine.sync?.jsonSha === f.json && mine.sync?.codeSha === f.code) continue;
+    const remote = JSON.parse(await text(f.json)) as Project;
+    remote.code = await text(f.code);
+    if (f.thumb) remote.thumb = "data:image/jpeg;base64," + (await api<{ content: string }>(c, `/git/blobs/${f.thumb}`)).content.replace(/\n/g, "");
+    remote.sync = { path: folder, jsonSha: f.json, codeSha: f.code, codeHash: hashCode(remote.code), dirty: false, lastSync: Date.now() };
+    if (!mine) {
+      const byId = local.find((p) => p.id === remote.id);
+      if (byId && !byId.sync?.path) remote.id = crypto.randomUUID();
+      await store.put(remote);
+      res.added++;
+    } else if (!mine.sync?.dirty) {
+      await store.put({ ...remote, id: mine.id });
+      res.updated++;
+    } else {
+      await store.put({ ...remote, id: crypto.randomUUID(), name: `${remote.name} (from GitHub)`, sync: undefined });
+      res.conflicts++;
+    }
+  }
+  return res;
+}
+
+export async function testConfig(c: SyncConfig): Promise<string> {
+  await headTree(c);
+  return "Connected";
+}

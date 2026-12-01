@@ -1,7 +1,14 @@
 import "./styles.css";
 import type { EditorView } from "@codemirror/view";
 import { createEditor, setCode } from "./editor";
-import { FORMATS, type LayerData, type ParamDef, type Project, type SketchResult } from "./model";
+import { DEFAULT_ANIM, FORMATS, type AnimSettings, type LayerData, type ParamDef, type PrintSettings, type Project, type SketchResult, type Track } from "./model";
+import { EMPTY_PRINT, drawPrint, plotLayers } from "./brushes/render";
+import { renderPrintPanel } from "./ui/printPanel";
+import { renderAnimPanel } from "./ui/animPanel";
+import { Painter } from "./anim/painter";
+import { buildTimeline, type Timeline } from "./anim/timeline";
+import { renderScore } from "./audio/score";
+import { getConfig, pullAll, pushProject } from "./sync";
 import { Runner } from "./runtime/runner";
 import { store, requestPersistence } from "./store";
 import { newProject } from "./project";
@@ -27,11 +34,12 @@ const nameBtn = h("button", { class: "btn small", title: "Projects" }, "");
 const codeToggle = h("button", { class: "btn small codeToggle" }, "Code");
 const statusEl = h("span", { class: "muted hide-sm", style: "font-size:12px" }, "");
 const exportBtn = h("button", { class: "btn primary" }, "Export");
-const track = h("div", { class: "seg", role: "group", "aria-label": "Output track" }, [
-  h("button", { class: "on" }, "Plot"),
-  h("button", { disabled: "", title: "Print track arrives at G4" }, "Print"),
-  h("button", { disabled: "", title: "Animate track arrives at G5. Video export is in Export." }, "Animate"),
-]);
+const trackBtns: Record<Track, HTMLElement> = {
+  plot: h("button", { onclick: () => setTrack("plot") }, "Plot"),
+  print: h("button", { onclick: () => setTrack("print") }, "Print"),
+  animate: h("button", { onclick: () => setTrack("animate") }, "Animate"),
+};
+const track = h("div", { class: "seg", role: "group", "aria-label": "Output track" }, Object.values(trackBtns));
 const header = h("header", { class: "top" }, [
   h("span", { class: "brand" }, "APPLS"),
   h("span", { class: "divider" }),
@@ -68,12 +76,19 @@ const stage = h("section", { class: "stage", "aria-label": "Sheet" }, [
   viewEl,
   statusLine,
 ]);
+const playBtn = h("button", { class: "btn small", "aria-label": "Play" }, "Play");
+const scrub = h("input", { type: "range", min: "0", max: "30", step: "0.01", value: "0", "aria-label": "Time" }) as HTMLInputElement;
+const timeLabel = h("span", { class: "mono muted" }, "0.0 s");
+const transport = h("div", { class: "transport", style: "display:none" }, [playBtn, scrub, timeLabel]);
+stage.insertBefore(transport, statusLine);
 
 const paramsSec = h("section");
 const seedSec = h("section");
 const presetsSec = h("section");
 const layersSec = h("section");
 const plotSec = h("section");
+const printSec = h("section");
+const animSec = h("section");
 const inspector = h("aside", { class: "inspector", "aria-label": "Inspector" }, [paramsSec, seedSec, presetsSec, layersSec, plotSec]);
 
 app.append(header, h("main", { class: "work" }, [codePanel, stage, inspector]));
@@ -82,6 +97,7 @@ codeToggle.onclick = () => codePanel.classList.toggle("open");
 nameBtn.onclick = () =>
   openProjects({
     current: project,
+    sync: syncNow,
     open: async (p) => { await loadProject(p); },
     create: async (p) => { await store.put(p); await loadProject(p); },
   });
@@ -105,17 +121,27 @@ function resizeCanvas() {
   canvas.height = Math.max(1, Math.round(r.height * dpr));
 }
 
+function deviceView(): View {
+  const dpr = window.devicePixelRatio || 1;
+  return { scale: view.scale * dpr, ox: view.ox * dpr, oy: view.oy * dpr };
+}
+
 function drawPreview() {
   const ctx = canvas.getContext("2d")!;
-  const dpr = window.devicePixelRatio || 1;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#0b0b0b";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   if (!project) return;
-  const v: View = { scale: view.scale * dpr, ox: view.ox * dpr, oy: view.oy * dpr };
-  const layers: LayerData[] = lastGood?.layers ?? [];
-  drawSheet(ctx, project.sheet, layers, v, { clip: visibleMm(), minWidthPx: 0.7 });
+  const tr = project.track ?? "plot";
+  if (tr === "animate") {
+    drawAnimFrame(ctx);
+    return;
+  }
+  const v = deviceView();
+  if (tr === "print") drawPrintPreview(ctx, v);
+  else drawSheet(ctx, project.sheet, plotCache(), v, { clip: visibleMm(), minWidthPx: 0.7 });
   // margin guide
+  const dpr = window.devicePixelRatio || 1;
   ctx.strokeStyle = "rgba(0,0,0,0.12)";
   ctx.setLineDash([4 * dpr, 4 * dpr]);
   ctx.lineWidth = 1;
@@ -123,6 +149,207 @@ function drawPreview() {
   ctx.strokeRect(v.ox + m * v.scale, v.oy + m * v.scale, (project.sheet.w - 2 * m) * v.scale, (project.sheet.h - 2 * m) * v.scale);
   ctx.setLineDash([]);
   scheduleEstimate();
+}
+
+// ---------------- plot track: what the plotter will draw (brushes as lines, one pen per colour)
+let resultId = 0;
+let plotMemo: { key: string; layers: LayerData[] } | null = null;
+function printSettings(): PrintSettings {
+  project.print ??= { ...EMPTY_PRINT, brush: {}, colour: {}, custom: {} };
+  return project.print;
+}
+function plotCache(): LayerData[] {
+  if (!lastGood) return [];
+  const key = resultId + JSON.stringify(project.print ?? {});
+  if (plotMemo?.key !== key) plotMemo = { key, layers: plotLayers(lastGood.layers, project.print) };
+  return plotMemo.layers;
+}
+
+// ---------------- print track: brushes are slow, so render once the view settles
+let printBmp: { c: HTMLCanvasElement; v: View; key: string } | null = null;
+let printTimer = 0;
+function drawPrintPreview(ctx: CanvasRenderingContext2D, v: View) {
+  const key = resultId + JSON.stringify(project.print ?? {}) + JSON.stringify(project.sheet);
+  if (printBmp && printBmp.key === key) {
+    const k = v.scale / printBmp.v.scale;
+    ctx.drawImage(printBmp.c, v.ox - printBmp.v.ox * k, v.oy - printBmp.v.oy * k, printBmp.c.width * k, printBmp.c.height * k);
+    if (k === 1 && v.ox === printBmp.v.ox && v.oy === printBmp.v.oy && printBmp.c.width === canvas.width && printBmp.c.height === canvas.height) return;
+  } else drawSheet(ctx, project.sheet, lastGood?.layers ?? [], v, { clip: visibleMm(), minWidthPx: 0.7 });
+  clearTimeout(printTimer);
+  printTimer = window.setTimeout(() => {
+    if ((project.track ?? "plot") !== "print" || !lastGood) return;
+    const c = document.createElement("canvas");
+    c.width = canvas.width;
+    c.height = canvas.height;
+    const cv = deviceView();
+    const t0 = performance.now();
+    drawPrint(c.getContext("2d")!, project.sheet, lastGood.layers, project.print, cv, { clip: visibleMm(), minPx: 0.7 });
+    printBmp = { c, v: cv, key };
+    statusEl.textContent = `Print preview · ${Math.round(performance.now() - t0)} ms`;
+    requestDraw();
+  }, 160);
+}
+
+// ---------------- animate track: 9:16 preview with sound
+const AW = 540, AH = 960;
+let tl: Timeline | null = null;
+let painter: Painter | null = null;
+const animCanvas = document.createElement("canvas");
+animCanvas.width = AW;
+animCanvas.height = AH;
+let playT = 0;
+let playing = false;
+let clockBase = 0;
+let audioCtx: AudioContext | null = null;
+let src: AudioBufferSourceNode | null = null;
+let audioBuf: AudioBuffer | null = null;
+let audioKey = "";
+
+function animSettings(): AnimSettings {
+  if (!project.anim || Object.keys(DEFAULT_ANIM).some((k) => !(k in project.anim!))) project.anim = { ...DEFAULT_ANIM, ...(project.anim ?? {}) };
+  return project.anim;
+}
+let scoreTimer = 0;
+function prepareScore() {
+  // compose in the background so Play starts at once
+  clearTimeout(scoreTimer);
+  scoreTimer = window.setTimeout(async () => {
+    const a = animSettings();
+    if (!tl || !a.sound || project.track !== "animate" || playing) return;
+    const key = scoreKey(a);
+    if (key === audioKey && audioBuf) return;
+    audioBuf = await renderScore({ theme: a.theme, length: tl.length, hold: tl.hold, convergence: tl.convergence, seed: a.musicSeed, pace: a.pace, coupling: a.coupling, legibility: a.legibility, strokes: tl.strokes.map((st) => ({ t: st.start, len: st.len, layer: st.layer })) });
+    audioKey = key;
+  }, 700);
+}
+function scoreKey(a: AnimSettings) {
+  return JSON.stringify([a.theme, a.pace, a.coupling, a.legibility, a.musicSeed, a.length, a.hold, a.order, a.reveal, a.overlap, a.orderSeed, a.seedPoints, a.angle, a.reverse, resultId]);
+}
+function rebuildAnim() {
+  if (!lastGood) return;
+  tl = buildTimeline(lastGood.layers, project.sheet, animSettings(), project.print);
+  painter = new Painter(AW, AH, project.sheet, tl, animSettings(), lastGood.layers, project.print);
+  scrub.max = String(tl.length + tl.hold);
+  playT = Math.min(playT, tl.length + tl.hold);
+  requestDraw();
+  prepareScore();
+}
+function drawAnimFrame(ctx: CanvasRenderingContext2D) {
+  if (!painter) rebuildAnim();
+  if (!painter || !tl) return;
+  painter.draw(animCanvas.getContext("2d")!, playT);
+  const k = Math.min((canvas.width * 0.94) / AW, (canvas.height * 0.94) / AH);
+  ctx.drawImage(animCanvas, (canvas.width - AW * k) / 2, (canvas.height - AH * k) / 2, AW * k, AH * k);
+  const total = tl.length + tl.hold;
+  timeLabel.textContent = `${playT.toFixed(1)} / ${total.toFixed(1)} s`;
+  if (!playing || document.activeElement !== scrub) scrub.value = String(playT);
+  statusLine.replaceChildren(
+    h("span", { style: "color:#ECE9E3" }, "Animate"),
+    h("span", {}, `${tl.strokes.length} strokes`),
+    h("span", {}, `Convergence ${tl.convergence.map((c) => c.toFixed(1) + " s").join(" · ")}`),
+    h("span", { class: "spacer" }),
+    h("span", {}, "Preview 540 × 960"),
+  );
+}
+function stopAudio() {
+  try { src?.stop(); } catch { /* already stopped */ }
+  src = null;
+}
+function pause() {
+  playing = false;
+  stopAudio();
+  playBtn.textContent = "Play";
+}
+async function play() {
+  if (!tl) rebuildAnim();
+  if (!tl) return;
+  const a = animSettings();
+  const total = tl.length + tl.hold;
+  if (playT >= total - 0.05) playT = 0;
+  playing = true;
+  playBtn.textContent = "Pause";
+  if (a.sound) {
+    // create and resume inside the tap, before any await (iPad needs this)
+    audioCtx ??= new AudioContext();
+    const resumed = audioCtx.resume();
+    const key = scoreKey(a);
+    if (key !== audioKey || !audioBuf) {
+      timeLabel.textContent = "Composing…";
+      audioBuf = await renderScore({ theme: a.theme, length: tl.length, hold: tl.hold, convergence: tl.convergence, seed: a.musicSeed, pace: a.pace, coupling: a.coupling, legibility: a.legibility, strokes: tl.strokes.map((st) => ({ t: st.start, len: st.len, layer: st.layer })) });
+      audioKey = key;
+    }
+    await resumed;
+    if (!playing) return;
+    stopAudio();
+    src = audioCtx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(audioCtx.destination);
+    src.start(0, playT);
+    clockBase = audioCtx.currentTime - playT;
+  } else clockBase = performance.now() / 1000 - playT;
+  const loop = () => {
+    if (!playing || !tl) return;
+    const now = a.sound && audioCtx ? audioCtx.currentTime : performance.now() / 1000;
+    playT = now - clockBase;
+    if (playT >= tl.length + tl.hold) {
+      playT = tl.length + tl.hold;
+      pause();
+    }
+    drawPreview();
+    if (playing) requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+}
+playBtn.onclick = () => (playing ? pause() : play());
+scrub.oninput = () => {
+  if (playing) pause();
+  playT = parseFloat(scrub.value);
+  requestDraw();
+};
+
+// ---------------- tracks and inspector
+function setTrack(t: Track) {
+  if (project.track === "animate" && t !== "animate") pause();
+  project.track = t;
+  for (const [k, b] of Object.entries(trackBtns)) b.classList.toggle("on", k === t);
+  transport.style.display = t === "animate" ? "" : "none";
+  renderInspector();
+  requestDraw();
+  scheduleSave();
+}
+function renderInspector() {
+  const t = project.track ?? "plot";
+  if (t === "plot") inspector.replaceChildren(paramsSec, seedSec, presetsSec, layersSec, plotSec);
+  else if (t === "print") {
+    renderPrint();
+    inspector.replaceChildren(printSec, paramsSec, seedSec, presetsSec);
+  } else {
+    renderAnimPanel(animSec, animSettings(), (rebuild) => {
+      if (playing) pause();
+      if (rebuild) rebuildAnim();
+      else prepareScore();
+      scheduleSave();
+    });
+    inspector.replaceChildren(animSec, paramsSec, seedSec);
+  }
+}
+function renderPrint() {
+  renderPrintPanel(printSec, {
+    layers: lastGood?.layers ?? [],
+    print: printSettings(),
+    paper: project.sheet.paper,
+    onChange: () => {
+      plotMemo = null;
+      painter = null;
+      requestDraw();
+      scheduleSave();
+    },
+    setColor: (name, color) => {
+      project.styles[name] = { ...project.styles[name], color };
+      run();
+      scheduleSave();
+    },
+  });
 }
 
 function visibleMm(): Bbox {
@@ -218,7 +445,7 @@ function scheduleEstimate() {
   clearTimeout(estTimer);
   estTimer = window.setTimeout(() => {
     if (!lastGood) return;
-    lastEst = estimatePlot(lastGood.layers, visibleMm(), plotSettings);
+    lastEst = estimatePlot(plotCache(), visibleMm(), plotSettings);
     const zoom = Math.round((view.scale / (96 / 25.4)) * 100);
     clear(statusLine).append(
       h("span", { style: "color:#ECE9E3" }, "On screen"),
@@ -228,7 +455,7 @@ function scheduleEstimate() {
       h("span", { class: "spacer" }),
       h("span", {}, `Zoom ${zoom}%`),
     );
-    renderLayers();
+    if ((project.track ?? "plot") === "plot") renderLayers();
   }, 120);
 }
 
@@ -246,7 +473,14 @@ async function run() {
   if (r.error === "superseded") return;
   result = r;
   if (r.ok) {
+    const names = JSON.stringify(r.layers.map((l) => l.name));
+    const namesChanged = names !== JSON.stringify(lastGood?.layers.map((l) => l.name) ?? []);
     lastGood = r;
+    resultId++;
+    plotMemo = null;
+    if (project.track === "animate") rebuildAnim();
+    else painter = null;
+    if (project.track === "print" && namesChanged) renderPrint();
     const sig = JSON.stringify(r.params.map((p) => [p.name, p.kind, p.min, p.max]));
     if (sig !== paramSig) {
       paramSig = sig;
@@ -447,9 +681,47 @@ function scheduleSave() {
   saveTimer = window.setTimeout(async () => {
     project.updated = Date.now();
     project.thumb = makeThumb();
+    if (getConfig()) project.sync = { ...(project.sync ?? {}), dirty: true };
     await store.put(project);
     statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
+    schedulePush();
   }, 700);
+}
+
+let pushTimer = 0;
+function schedulePush() {
+  const cfg = getConfig();
+  if (!cfg) return;
+  clearTimeout(pushTimer);
+  pushTimer = window.setTimeout(async () => {
+    if (!navigator.onLine) {
+      statusEl.textContent = "Saved · will sync when online";
+      return;
+    }
+    try {
+      statusEl.textContent = "Syncing…";
+      const p = project;
+      await pushProject(cfg, p);
+      await store.put(p);
+      statusEl.textContent = "Saved · synced to GitHub";
+    } catch (e) {
+      statusEl.textContent = "Saved · sync failed";
+      console.warn(e);
+    }
+  }, 6000);
+}
+
+export async function syncNow(): Promise<string> {
+  const cfg = getConfig();
+  if (!cfg) return "GitHub sync is not set up";
+  const r = await pullAll(cfg);
+  const fresh = await store.get(project.id);
+  if (fresh && fresh.sync?.codeSha !== project.sync?.codeSha && !project.sync?.dirty) await loadProject(fresh);
+  if (project.sync?.dirty || !project.sync?.path) {
+    await pushProject(cfg, project);
+    await store.put(project);
+  }
+  return `Synced · ${r.added} new, ${r.updated} updated${r.conflicts ? `, ${r.conflicts} kept as copies` : ""}`;
 }
 
 function makeThumb(): string | undefined {
@@ -479,10 +751,17 @@ async function loadProject(p: Project) {
   renderPresets();
   renderLayers();
   renderPlotSettings();
+  painter = null;
+  tl = null;
+  playT = 0;
+  for (const [k, b] of Object.entries(trackBtns)) b.classList.toggle("on", k === (p.track ?? "plot"));
+  transport.style.display = p.track === "animate" ? "" : "none";
+  renderInspector();
   statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
   resizeCanvas();
   fit();
   await run();
+  renderInspector();
 }
 
 let runTimer = 0;
@@ -503,7 +782,8 @@ function debouncedRun() {
     await store.put(p);
   }
   await loadProject(p);
-  window.addEventListener("online", () => (statusEl.textContent = "Saved · online"));
+  if (getConfig() && navigator.onLine) syncNow().then((m) => (statusEl.textContent = m)).catch(() => (statusEl.textContent = "Saved · sync failed"));
+  window.addEventListener("online", () => { statusEl.textContent = "Saved · online"; schedulePush(); });
   window.addEventListener("offline", () => (statusEl.textContent = "Saved · offline"));
   if ("serviceWorker" in navigator && import.meta.env.PROD) navigator.serviceWorker.register("./sw.js").catch(() => {});
 })();

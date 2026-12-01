@@ -1,7 +1,7 @@
 // Single-file raster export. The image is drawn in small tiles and streamed into the
 // encoder band by band, so A1/A0 at 300 dpi work within iPad Safari's canvas limits.
 import type { LayerData, SheetSpec } from "../model";
-import { drawSheet } from "../render/draw";
+import { drawSheet, type Bbox, type View } from "../render/draw";
 import { SRGB_ICC } from "./icc";
 import { JpegStreamEncoder, type Sink } from "./jpeg";
 import { PngStreamEncoder } from "./png";
@@ -16,6 +16,8 @@ export interface RasterJob {
   sink: Sink;
   onProgress?: (f: number) => void;
   signal?: AbortSignal;
+  /** custom painter (print track with brushes); defaults to plain pens */
+  draw?: (ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, v: View, clip: Bbox) => void;
 }
 
 export function rasterSize(sheet: SheetSpec, dpi?: number, longEdge?: number) {
@@ -57,7 +59,9 @@ export async function renderRaster(job: RasterJob): Promise<{ w: number; h: numb
       ctx.fillStyle = job.sheet.paper;
       ctx.fillRect(0, 0, tileW, BAND);
       const clip = { x0: x0 / scale, y0: y0 / scale, x1: (x0 + cols) / scale, y1: (y0 + rows) / scale };
-      drawSheet(ctx, job.sheet, job.layers, { scale, ox: -x0, oy: -y0 }, { clip, paper: false });
+      const v = { scale, ox: -x0, oy: -y0 };
+      if (job.draw) job.draw(ctx, v, clip);
+      else drawSheet(ctx, job.sheet, job.layers, v, { clip, paper: false });
       const img = ctx.getImageData(0, 0, cols, rows).data;
       for (let r = 0; r < rows; r++) band.set(img.subarray(r * cols * 4, (r + 1) * cols * 4), (r * W + x0) * 4);
     }

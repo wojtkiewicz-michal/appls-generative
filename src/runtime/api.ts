@@ -55,7 +55,7 @@ export interface Bounds {
 }
 
 export interface SketchOptions {
-  layers?: Record<string, Partial<LayerStyle>>;
+  layers?: Record<string, Partial<LayerStyle> & { brush?: string }>;
 }
 
 export type SketchFn = (s: Sketch) => void;
@@ -72,14 +72,28 @@ export function sketch(a: SketchOptions | SketchFn, b?: SketchFn): SketchDef {
 
 const DEFAULT_COLORS = ["#1c1b19", "#2b3f73", "#9a4a3a", "#b88a3e", "#2f6f6a", "#5a2e22"];
 
+export interface PathMeta {
+  /** Animation order key, used by the "Custom key" order. */
+  key?: number;
+  /** Colour for this path (used when the layer's colour mode is "From code"). */
+  color?: string;
+}
+
 export class Layer {
   paths: Polyline[] = [];
-  constructor(public name: string, public style: LayerStyle) {}
-  add(p: Polyline | Polyline[]): this {
+  keys: (number | undefined)[] = [];
+  colors: (string | undefined)[] = [];
+  constructor(public name: string, public style: LayerStyle & { brush?: string }) {}
+  add(p: Polyline | Polyline[], meta: PathMeta = {}): this {
     if (!p || p.length === 0) return this;
-    if (Array.isArray(p[0]) && Array.isArray((p[0] as unknown as Pt[])[0])) {
-      for (const q of p as Polyline[]) if (q.length > 1) this.paths.push(q);
-    } else if ((p as Polyline).length > 1) this.paths.push(p as Polyline);
+    const push = (q: Polyline) => {
+      if (q.length < 2) return;
+      this.paths.push(q);
+      this.keys.push(meta.key);
+      this.colors.push(meta.color);
+    };
+    if (Array.isArray(p[0]) && Array.isArray((p[0] as unknown as Pt[])[0])) for (const q of p as Polyline[]) push(q);
+    else push(p as Polyline);
     return this;
   }
 }
@@ -129,7 +143,7 @@ export class Sketch {
   /** Smooth seeded noise in roughly [-1,1]. */
   noise = (x: number, y: number): number => this.n2(x, y);
 
-  layer(name: string, style: Partial<LayerStyle> = {}): Layer {
+  layer(name: string, style: Partial<LayerStyle> & { brush?: string } = {}): Layer {
     let l = this.layers.get(name);
     if (!l) {
       const d = this.defaults[name] ?? {};
@@ -137,6 +151,7 @@ export class Sketch {
       l = new Layer(name, {
         color: style.color ?? d.color ?? DEFAULT_COLORS[i % DEFAULT_COLORS.length],
         width: style.width ?? d.width ?? 0.3,
+        brush: style.brush ?? (d as { brush?: string }).brush,
       });
       this.layers.set(name, l);
     }
@@ -148,7 +163,15 @@ export class Sketch {
   }
 
   toLayers(): LayerData[] {
-    return [...this.layers.values()].map((l) => ({ name: l.name, ...l.style, paths: l.paths }));
+    return [...this.layers.values()].map((l) => ({
+      name: l.name,
+      color: l.style.color,
+      width: l.style.width,
+      brush: l.style.brush,
+      paths: l.paths,
+      keys: l.keys.some((k) => k !== undefined) ? l.keys : undefined,
+      colors: l.colors.some((c) => c !== undefined) ? l.colors : undefined,
+    }));
   }
 }
 

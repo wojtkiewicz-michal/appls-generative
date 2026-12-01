@@ -90,7 +90,7 @@ main.work { flex: 1; display: flex; min-height: 0; position: relative; }
 .pcard.current img { outline: 1px solid var(--text); outline-offset: 3px; }
 
 .codeToggle { display: none; }
-@media (max-width: 1180px) {
+@media (max-width: 1280px) {
   .codeToggle { display: inline-block; }
   .code { position: absolute; left: 0; top: 0; bottom: 0; z-index: 10; width: min(480px, 92vw); transform: translateX(-102%); transition: transform 0.2s ease; box-shadow: 8px 0 24px rgba(0,0,0,0.5); }
   .code.open { transform: none; }
@@ -99,3 +99,23 @@ main.work { flex: 1; display: flex; min-height: 0; position: relative; }
   .inspector { display: none; }
   .hide-sm { display: none; }
 }
+
+/* tracks */
+.ogrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.ochip { display: flex; flex-direction: column; align-items: flex-start; text-align: left; border: 1px solid var(--line2); background: transparent; border-radius: 3px; padding: 6px 8px; }
+.ochip .sub { font-size: 11px; color: var(--text2); }
+.ochip.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+.ochip.on .sub { color: #3a3833; }
+.transport { display: flex; align-items: center; gap: 12px; padding: 0 16px; height: 44px; border-top: 1px solid #1f1f1f; }
+.transport input[type=range] { flex: 1; }
+.marks { position: relative; height: 0; }
+.gallery-split { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 24px; align-items: start; }
+.brush-groups { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
+.bgroup { display: flex; flex-direction: column; gap: 10px; }
+.bgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 16px 14px; }
+.bcard { display: flex; flex-direction: column; gap: 6px; background: none; border: 0; padding: 0; text-align: left; }
+.bcard .row { display: flex; justify-content: space-between; gap: 6px; font-size: 12px; }
+.bcard.on canvas { outline: 1px solid var(--text); outline-offset: 3px; }
+.brush-editor { position: sticky; top: 0; display: flex; flex-direction: column; gap: 12px; background: var(--panel); }
+.brush-editor .head { display: flex; justify-content: space-between; align-items: baseline; }
+@media (max-width: 900px) { .gallery-split { grid-template-columns: 1fr; } .brush-editor { position: static; } }

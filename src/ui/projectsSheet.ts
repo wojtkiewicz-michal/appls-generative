@@ -1,6 +1,7 @@
 import { FORMATS, type Project } from "../model";
 import { newProject } from "../project";
 import { store } from "../store";
+import { getConfig, setConfig, testConfig } from "../sync";
 import { TEMPLATES } from "../templates";
 import { chips, clear, h, overlay } from "./dom";
 
@@ -12,7 +13,7 @@ const PAPERS: [string, string][] = [
   ["Black", "#1A1A1A"],
 ];
 
-export function openProjects(o: { current: Project; open: (p: Project) => Promise<void>; create: (p: Project) => Promise<void> }) {
+export function openProjects(o: { current: Project; sync: () => Promise<string>; open: (p: Project) => Promise<void>; create: (p: Project) => Promise<void> }) {
   const body = h("div", { class: "body" });
   const { close } = overlay("Projects", body);
 
@@ -104,6 +105,35 @@ export function openProjects(o: { current: Project; open: (p: Project) => Promis
     );
   };
   drawList();
+
+  // ---------------- GitHub sync
+  const cfg = getConfig();
+  const token = h("input", { class: "field mono", type: "password", placeholder: "github_pat_…", value: cfg?.token ?? "", autocomplete: "off", style: "width:100%;font-size:12px" }) as HTMLInputElement;
+  const repo = h("input", { class: "field mono", value: cfg?.repo ?? "wojtkiewicz-michal/appls-projects", style: "width:100%;font-size:12px" }) as HTMLInputElement;
+  const msg = h("span", { class: "muted", style: "font-size:12px" }, cfg ? "Sync is on. Projects sync when saved and when the app opens." : "Off. Projects stay on this device only.");
+  const saveCfg = h("button", { class: "btn small" }, "Save and test");
+  saveCfg.onclick = async () => {
+    if (!token.value.trim()) { setConfig(null); msg.textContent = "Sync turned off."; return; }
+    const c = { token: token.value.trim(), repo: repo.value.trim(), branch: "main" };
+    msg.textContent = "Testing…";
+    try { await testConfig(c); setConfig(c); msg.textContent = "Connected. Sync is on."; }
+    catch (e) { msg.textContent = `Could not connect: ${(e as Error).message}`; }
+  };
+  const now = h("button", { class: "btn small" }, "Sync now");
+  now.onclick = async () => {
+    msg.textContent = "Syncing…";
+    try { msg.textContent = await o.sync(); drawList(); }
+    catch (e) { msg.textContent = `Sync failed: ${(e as Error).message}`; }
+  };
+  body.append(
+    h("section", { style: "display:flex;flex-direction:column;gap:10px" }, [
+      h("span", { class: "label" }, "GitHub sync"),
+      h("div", { class: "formgrid" }, [h("span", { class: "muted" }, "Repository"), repo, h("span", { class: "muted" }, "Access token"), token]),
+      h("div", { style: "display:flex;gap:8px" }, [saveCfg, now]),
+      msg,
+      h("span", { class: "muted", style: "font-size:12px" }, "The token is stored on this device only. Each project is a folder with project.json, sketch.ts and thumb.jpg, so Claude can edit sketch.ts directly."),
+    ]),
+  );
 
   // install hint on iPad Safari when not installed
   const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone;
