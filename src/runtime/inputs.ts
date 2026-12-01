@@ -30,6 +30,8 @@ export class ImageSampler {
   get height() { return this.img.h; }
   /** mm covered by one pixel */
   get pixelMm() { return this.rect.w / this.img.w; }
+  /** Where the image sits on the sheet (mm). Trace or fill within this to use the whole image. */
+  get bounds() { return { x: this.rect.x, y: this.rect.y, w: this.rect.w, h: this.rect.h }; }
 
   inside(x: number, y: number): boolean {
     const r = this.rect;
@@ -153,8 +155,9 @@ export interface FitOpts {
   scale?: number;
 }
 
-export function placeRect(w: number, h: number, area: Rect, o: FitOpts, trueSize = false): Rect {
-  const fit = o.fit ?? (trueSize ? "none" : "cover");
+export function placeRect(w: number, h: number, area: Rect, o: FitOpts): Rect {
+  // default: whole input visible, centred in the working area
+  const fit = o.fit ?? "contain";
   let rw = w, rh = h;
   if (fit === "stretch") { rw = area.w; rh = area.h; }
   else if (fit === "cover" || fit === "contain") {
@@ -165,8 +168,8 @@ export function placeRect(w: number, h: number, area: Rect, o: FitOpts, trueSize
   const s = o.scale ?? 1;
   rw *= s;
   rh *= s;
-  const x = fit === "none" ? area.x : area.x + (area.w - rw) / 2;
-  const y = fit === "none" ? area.y : area.y + (area.h - rh) / 2;
+  const x = area.x + (area.w - rw) / 2;
+  const y = area.y + (area.h - rh) / 2;
   return { x: x + (o.x ?? 0), y: y + (o.y ?? 0), w: rw, h: rh };
 }
 

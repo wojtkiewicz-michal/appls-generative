@@ -79,7 +79,7 @@ export default sketch({ layers: { Ink: { color: '#1c1b19', width: 0.3 } } }, (s)
   const follow = param('Follow edges', 0.7, { min: 0, max: 1 })
   const softness = param('Softness', 2, { min: 0, max: 10, unit: 'mm' })
 
-  const img = s.image(name, { fit: 'cover' })
+  const img = s.image(name)                           // whole image, centred in the working area
   const soft = img.blur(softness)
   const wander = field.angle(s.noise, { scale: 0.005, curl: 0.25 })
 
@@ -89,7 +89,7 @@ export default sketch({ layers: { Ink: { color: '#1c1b19', width: 0.3 } } }, (s)
     const w = Math.min(1, soft.edge(x, y) * 3) * follow
     return Math.atan2(w * Math.sin(2 * a) + (1 - w) * Math.sin(2 * b), w * Math.cos(2 * a) + (1 - w) * Math.cos(2 * b)) / 2
   }
-  const lines = trace.even(f, s.bounds, {
+  const lines = trace.even(f, img.bounds, {             // fill exactly the area the image covers
     separation: (x, y) => dark + (light - dark) * Math.pow(soft.brightness(x, y), contrast),
     minSeparation: dark,
     step: 0.7,
@@ -109,7 +109,7 @@ export default sketch((s) => {
   const spread = param('Spread', 2.5, { min: 0, max: 15, unit: 'mm' })
   const title = param('Title size', 6, { min: 2, max: 30, unit: 'mm' })
 
-  const d = s.svg(drawing, { fit: 'contain' })
+  const d = s.svg(drawing)                           // whole drawing, centred
   for (let k = 0; k < copies; k++) {
     const o = k * spread
     s.layer('Ink').add(d.paths.map((p) => p.map(([x, y]) => [x + o, y - o] as [number, number])))

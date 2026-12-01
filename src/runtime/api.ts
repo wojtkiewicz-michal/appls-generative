@@ -194,10 +194,10 @@ export class Sketch {
     return entry.s;
   }
 
-  /** Linework from an SVG in Assets, in mm. Default: true size from the top-left of the drawable area. */
+  /** Linework from an SVG in Assets, in mm. Default: fitted whole and centred in the drawable area; fit 'none' keeps true size, centred. */
   svg(name = "", o: FitOpts = {}): { paths: Polyline[]; colors: string[]; layers: string[]; bounds: Bounds } {
     const a = findAsset(name, "svg") as Extract<AssetPayload, { kind: "svg" }>;
-    const r = placeRect(a.w, a.h, o.area ?? this.bounds, { fit: "none", ...o }, true);
+    const r = placeRect(a.w, a.h, o.area ?? this.bounds, o);
     const kx = r.w / a.w, ky = r.h / a.h;
     return {
       paths: a.paths.map((p) => p.map(([x, y]) => [r.x + x * kx, r.y + y * ky] as Pt)),

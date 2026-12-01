@@ -44,11 +44,12 @@ Each project has its own Assets (inspector › Assets › Add, or drag files ont
 A `param('Image', '')` whose default is not a colour becomes an asset picker. An empty name means the first asset of that kind.
 
 ```ts
-const img = s.image(name, { fit: 'cover' })  // fit: cover | contain | stretch | none; area: s.bounds by default
+const img = s.image(name)  // whole image, centred in the working area (s.bounds); fit: contain (default) | cover | stretch | none
+img.bounds                // where the image sits (mm): trace or fill within this
 img.brightness(x, y)  // 0..1, also darkness, rgb, color, inside
 img.edge(x, y)        // 0..1 edge strength;  img.angle(x, y) contour direction (radians)
 const soft = img.blur(2)  // blurred copy, radius in mm
-const d = s.svg(name, { fit: 'contain' })    // d.paths, d.colors, d.layers, d.bounds; fit 'none' keeps true mm size
+const d = s.svg(name)      // fitted whole and centred; fit 'none' keeps true mm size (centred). d.paths, d.colors, d.layers, d.bounds
 const rows = s.data(name)                    // CSV → array of objects (numbers parsed), JSON → value, TXT → string
 s.text('TITLE', x, y, { size: 5, font: 'hershey-sans', align: 'left', width })  // single-stroke text, size = cap height in mm
 ```
