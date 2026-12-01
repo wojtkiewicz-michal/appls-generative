@@ -67,6 +67,68 @@ export default sketch((s) => {
   }
 })
 `,
+  "Image: flow lines": `// Flow lines that follow a photograph: dense where it is dark, open where it is light.
+// Add an image in Assets (inspector), then pick it below.
+import { sketch, param, field, trace } from 'appls'
+
+export default sketch({ layers: { Ink: { color: '#1c1b19', width: 0.3 } } }, (s) => {
+  const name = param('Image', '')                      // empty = first image in Assets
+  const dark = param('Spacing in darks', 1.2, { min: 0.4, max: 5, unit: 'mm' })
+  const light = param('Spacing in lights', 9, { min: 2, max: 25, unit: 'mm' })
+  const contrast = param('Contrast', 1.6, { min: 0.4, max: 4 })
+  const follow = param('Follow edges', 0.7, { min: 0, max: 1 })
+  const softness = param('Softness', 2, { min: 0, max: 10, unit: 'mm' })
+
+  const img = s.image(name, { fit: 'cover' })
+  const soft = img.blur(softness)
+  const wander = field.angle(s.noise, { scale: 0.005, curl: 0.25 })
+
+  // blend the image's contour direction with a gentle noise field
+  const f = (x: number, y: number) => {
+    const a = soft.angle(x, y), b = wander(x, y)
+    const w = Math.min(1, soft.edge(x, y) * 3) * follow
+    return Math.atan2(w * Math.sin(2 * a) + (1 - w) * Math.sin(2 * b), w * Math.cos(2 * a) + (1 - w) * Math.cos(2 * b)) / 2
+  }
+  const lines = trace.even(f, s.bounds, {
+    separation: (x, y) => dark + (light - dark) * Math.pow(soft.brightness(x, y), contrast),
+    minSeparation: dark,
+    step: 0.7,
+    random: () => s.random(),
+  })
+  s.layer('Ink').add(lines)
+  s.log(lines.length + ' lines')
+})
+`,
+  "SVG, data and text": `// Your own linework (SVG from Rhino or Illustrator), values from a CSV, and single-stroke text.
+// Add an .svg (and optionally a .csv with a numeric column 'value') in Assets.
+import { sketch, param, geom, fonts } from 'appls'
+
+export default sketch((s) => {
+  const drawing = param('Drawing', '')                // empty = first SVG in Assets
+  const copies = param('Echoes', 6, { min: 1, max: 30, step: 1 })
+  const spread = param('Spread', 2.5, { min: 0, max: 15, unit: 'mm' })
+  const title = param('Title size', 6, { min: 2, max: 30, unit: 'mm' })
+
+  const d = s.svg(drawing, { fit: 'contain' })
+  for (let k = 0; k < copies; k++) {
+    const o = k * spread
+    s.layer('Ink').add(d.paths.map((p) => p.map(([x, y]) => [x + o, y - o] as [number, number])))
+  }
+
+  // optional data: one tick per row, length from the 'value' column
+  try {
+    const rows = s.data<{ value: number }[]>('')
+    const max = Math.max(...rows.map((r) => r.value))
+    rows.forEach((r, i) => {
+      const x = s.bounds.x + (i / Math.max(1, rows.length - 1)) * s.bounds.w
+      s.layer('Data').add([[x, s.h - s.margin], [x, s.h - s.margin - (r.value / max) * 20]])
+    })
+  } catch { /* no data file: skip */ }
+
+  s.layer('Text').add(s.text('UNTITLED STUDY', s.bounds.x, s.margin * 0.7, { size: title, font: fonts[0] }))
+  s.layer('Text').add(s.text('pen plotted · 2026', s.w - s.margin, s.h - s.margin * 0.4, { size: title * 0.45, font: 'hershey-script', align: 'right' }))
+})
+`,
   Blank: `import { sketch, param } from 'appls'
 
 export default sketch((s) => {

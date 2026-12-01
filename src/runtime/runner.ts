@@ -1,6 +1,7 @@
 // Main-thread wrapper around the sketch worker, with a timeout that restarts it.
 import type { SketchResult } from "../model";
 import type { RunRequest } from "./worker";
+import type { AssetPayload } from "../assets";
 
 const TIMEOUT_MS = 8000;
 
@@ -9,6 +10,13 @@ export class Runner {
   private seq = 0;
   private pending = new Map<number, (r: SketchResult) => void>();
   private timer: number | undefined;
+  private assets: AssetPayload[] = [];
+
+  /** Send project assets to the worker once (and again if it restarts). */
+  setAssets(items: AssetPayload[]) {
+    this.assets = items;
+    this.worker.postMessage({ type: "assets", items });
+  }
 
   constructor() {
     this.spawn();
@@ -22,6 +30,7 @@ export class Runner {
       window.clearTimeout(this.timer);
       cb?.(e.data.result);
     };
+    if (this.assets?.length) this.worker.postMessage({ type: "assets", items: this.assets });
   }
 
   run(req: Omit<RunRequest, "id">): Promise<SketchResult> {

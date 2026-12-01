@@ -35,7 +35,28 @@ export default sketch({ layers: { Ink: { color: '#1c1b19', width: 0.3 } } }, (s)
 
 - `geom`: circle, rect, length, mid, inCircle, inBounds, resample, simplify, hatch
 - `list` (Grasshopper-style): range, divide, series, remap, longest, shortest, cross
-- `field.angle(noise, { scale, curl, octaves })`, `trace.line(...)`, `trace.even(field, bounds, { separation, step })`
+- `field.angle(noise, { scale, curl, octaves })`, `trace.line(...)`, `trace.even(field, bounds, { separation, minSeparation, step })`. `separation` can be a number or a function `(x, y) => mm` for variable density.
+
+## Assets (images, SVG, data, fonts)
+
+Each project has its own Assets (inspector › Assets › Add, or drag files onto the window). Supported: JPEG, PNG, WebP, HEIC (iPad), SVG, CSV/TSV, JSON, TXT. Assets are stored on the device and synced to GitHub in `projects/<name>/assets/`.
+
+A `param('Image', '')` whose default is not a colour becomes an asset picker. An empty name means the first asset of that kind.
+
+```ts
+const img = s.image(name, { fit: 'cover' })  // fit: cover | contain | stretch | none; area: s.bounds by default
+img.brightness(x, y)  // 0..1, also darkness, rgb, color, inside
+img.edge(x, y)        // 0..1 edge strength;  img.angle(x, y) contour direction (radians)
+const soft = img.blur(2)  // blurred copy, radius in mm
+const d = s.svg(name, { fit: 'contain' })    // d.paths, d.colors, d.layers, d.bounds; fit 'none' keeps true mm size
+const rows = s.data(name)                    // CSV → array of objects (numbers parsed), JSON → value, TXT → string
+s.text('TITLE', x, y, { size: 5, font: 'hershey-sans', align: 'left', width })  // single-stroke text, size = cap height in mm
+```
+
+- Images are decoded at 4096 px on the long edge by default; change per project in Assets (1024, 2048, 4096). The originals are kept.
+- Guide toggle in Assets shows the placed image under the drawing (preview only, never exported).
+- Fonts (`fonts` export): hershey-sans, hershey-sans-med, hershey-serif, hershey-serif-italic, hershey-script, hershey-gothic, ems-readability, ems-tech. Hershey fonts are public domain; EMS fonts are SIL OFL (see `src/strokefonts/LICENSE.md`).
+- Templates: "Image: flow lines" and "SVG, data and text".
 
 ## Test checklist
 

@@ -9,6 +9,9 @@ import { Painter } from "./anim/painter";
 import { buildTimeline, type Timeline } from "./anim/timeline";
 import { renderScore } from "./audio/score";
 import { getConfig, pullAll, pushProject } from "./sync";
+import { addFiles, guideBitmap, kindOf, payloadFor } from "./assets";
+import { assetStore } from "./store";
+import type { AssetRec } from "./model";
 import { Runner } from "./runtime/runner";
 import { store, requestPersistence } from "./store";
 import { newProject } from "./project";
@@ -140,6 +143,7 @@ function drawPreview() {
   const v = deviceView();
   if (tr === "print") drawPrintPreview(ctx, v);
   else drawSheet(ctx, project.sheet, plotCache(), v, { clip: visibleMm(), minWidthPx: 0.7 });
+  drawGuides(ctx, v);
   // margin guide
   const dpr = window.devicePixelRatio || 1;
   ctx.strokeStyle = "rgba(0,0,0,0.12)";
@@ -319,10 +323,10 @@ function setTrack(t: Track) {
 }
 function renderInspector() {
   const t = project.track ?? "plot";
-  if (t === "plot") inspector.replaceChildren(paramsSec, seedSec, presetsSec, layersSec, plotSec);
+  if (t === "plot") inspector.replaceChildren(paramsSec, seedSec, presetsSec, layersSec, assetsSec, plotSec);
   else if (t === "print") {
     renderPrint();
-    inspector.replaceChildren(printSec, paramsSec, seedSec, presetsSec);
+    inspector.replaceChildren(printSec, paramsSec, seedSec, presetsSec, assetsSec);
   } else {
     renderAnimPanel(animSec, animSettings(), (rebuild) => {
       if (playing) pause();
@@ -330,7 +334,7 @@ function renderInspector() {
       else prepareScore();
       scheduleSave();
     });
-    inspector.replaceChildren(animSec, paramsSec, seedSec);
+    inspector.replaceChildren(animSec, paramsSec, seedSec, assetsSec);
   }
 }
 function renderPrint() {
@@ -549,6 +553,17 @@ function renderParams() {
       cb.checked = cur as boolean;
       cb.onchange = () => { project.params[d.name] = cb.checked; run(); scheduleSave(); };
       paramsSec.append(h("label", { class: "toggle" }, [cb, h("span", {}, d.name)]));
+    } else if (d.kind === "asset") {
+      const sel = h("select", { class: "field", "aria-label": d.name, style: "width:100%" }) as HTMLSelectElement;
+      const opts: [string, string][] = [["", "First matching asset"], ...assetRecs.map((a) => [a.name, a.name] as [string, string])];
+      if (cur && !assetRecs.some((a) => a.name === cur)) opts.push([cur as string, `${cur} (missing)`]);
+      for (const [v, t] of opts) {
+        const o = h("option", { value: v }, t) as HTMLOptionElement;
+        if (v === cur) o.selected = true;
+        sel.append(o);
+      }
+      sel.onchange = () => { project.params[d.name] = sel.value; run(); scheduleSave(); };
+      paramsSec.append(h("label", { class: "param" }, [h("span", {}, d.name), sel]));
     } else {
       const c = h("input", { type: "color", value: cur as string }) as HTMLInputElement;
       c.oninput = () => { project.params[d.name] = c.value; run(); scheduleSave(); };
@@ -715,6 +730,8 @@ export async function syncNow(): Promise<string> {
   const cfg = getConfig();
   if (!cfg) return "GitHub sync is not set up";
   const r = await pullAll(cfg);
+  await loadAssets();
+  await run();
   const fresh = await store.get(project.id);
   if (fresh && fresh.sync?.codeSha !== project.sync?.codeSha && !project.sync?.dirty) await loadProject(fresh);
   if (project.sync?.dirty || !project.sync?.path) {
@@ -760,6 +777,7 @@ async function loadProject(p: Project) {
   statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
   resizeCanvas();
   fit();
+  await loadAssets();
   await run();
   renderInspector();
 }
@@ -769,6 +787,137 @@ function debouncedRun() {
   clearTimeout(runTimer);
   runTimer = window.setTimeout(run, 250);
 }
+
+// ------------------------------------------------------------------ assets: images, SVG drawings, data
+const assetsSec = h("section");
+let assetRecs: AssetRec[] = [];
+const guide = { on: false, opacity: 0.35, ...JSON.parse(localStorage.getItem("appls.guide") || "{}") };
+const guideBmps = new Map<string, ImageBitmap | null>();
+const fileInput = h("input", { type: "file", multiple: "", accept: "image/*,.heic,.heif,.svg,.csv,.tsv,.json,.txt", style: "display:none" }) as HTMLInputElement;
+document.body.append(fileInput);
+fileInput.onchange = async () => {
+  if (fileInput.files?.length) await importFiles([...fileInput.files]);
+  fileInput.value = "";
+};
+
+async function importFiles(files: File[]) {
+  const { added, errors } = await addFiles(project.id, files, assetRecs.map((a) => a.name));
+  if (errors.length) alert(errors.join("\n"));
+  if (added.length) {
+    project.updated = Date.now();
+    await loadAssets();
+    renderParams();
+    await run();
+    scheduleSave();
+  }
+}
+
+async function loadAssets() {
+  assetRecs = await assetStore.list(project.id);
+  renderAssets();
+  const res = project.assetRes ?? 4096;
+  statusEl.textContent = assetRecs.length ? "Preparing assets…" : statusEl.textContent;
+  const items = [];
+  for (const r of assetRecs) {
+    try {
+      const p = await payloadFor(r, res);
+      if (p) items.push(p);
+    } catch (e) {
+      consoleEl.append(h("div", { class: "err" }, `${r.name}: ${(e as Error).message}`));
+    }
+  }
+  runner.setAssets(items);
+  if (assetRecs.length) statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
+}
+
+function renderAssets() {
+  const add = h("button", { class: "btn small" }, "Add");
+  add.onclick = () => fileInput.click();
+  clear(assetsSec).append(h("div", { class: "head" }, [h("span", { class: "label" }, "Assets"), add]));
+  if (!assetRecs.length) assetsSec.append(h("span", { class: "muted", style: "font-size:12px" }, "Images, SVG drawings, CSV or JSON for this project. Drop files here on a PC."));
+  for (const a of assetRecs) {
+    const kind = kindOf(a.name, a.mime);
+    const thumb = kind === "data" ? h("span", { class: "athumb mono" }, a.name.split(".").pop()!.toUpperCase()) : h("img", { class: "athumb", alt: "", src: URL.createObjectURL(a.blob) });
+    const kb = a.size > 1e6 ? `${(a.size / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(a.size / 1024))} KB`;
+    const info = kind === "image" && a.w ? `${a.w} × ${a.h} px · ${kb}` : kb;
+    const ren = h("button", { class: "btn small" }, "Rename");
+    ren.onclick = async () => {
+      const n = prompt("New name (update the name in your code too)", a.name)?.trim();
+      if (!n || n === a.name || assetRecs.some((x) => x.name === n)) return;
+      await assetStore.remove(a.key);
+      await assetStore.put({ ...a, name: n, key: `${project.id}/${n}`, updated: Date.now(), sha: undefined });
+      await loadAssets();
+      renderParams();
+      await run();
+      scheduleSave();
+    };
+    const del = h("button", { class: "btn small" }, "Delete");
+    del.onclick = async () => {
+      if (!confirm(`Delete ${a.name} from this project?`)) return;
+      await assetStore.remove(a.key);
+      await loadAssets();
+      renderParams();
+      await run();
+      scheduleSave();
+    };
+    assetsSec.append(h("div", { class: "asset" }, [thumb, h("div", { style: "flex:1;min-width:0" }, [h("div", { class: "aname" }, a.name), h("div", { class: "mono muted" }, info)]), ren, del]));
+  }
+  const resSel = h("select", { class: "field", "aria-label": "Sampling resolution" }) as HTMLSelectElement;
+  for (const r of [1024, 2048, 4096]) {
+    const o = h("option", { value: String(r) }, `${r} px`) as HTMLOptionElement;
+    if (r === (project.assetRes ?? 4096)) o.selected = true;
+    resSel.append(o);
+  }
+  resSel.onchange = async () => {
+    project.assetRes = +resSel.value;
+    await loadAssets();
+    await run();
+    scheduleSave();
+  };
+  const gcb = h("input", { type: "checkbox" }) as HTMLInputElement;
+  gcb.checked = guide.on;
+  gcb.onchange = () => { guide.on = gcb.checked; localStorage.setItem("appls.guide", JSON.stringify(guide)); requestDraw(); };
+  const gop = h("input", { type: "range", min: "0.05", max: "1", step: "0.05", value: String(guide.opacity), "aria-label": "Guide opacity", style: "width:90px" }) as HTMLInputElement;
+  gop.oninput = () => { guide.opacity = +gop.value; localStorage.setItem("appls.guide", JSON.stringify(guide)); requestDraw(); };
+  if (assetRecs.some((a) => kindOf(a.name, a.mime) === "image")) {
+    assetsSec.append(
+      h("div", { style: "display:flex;gap:10px;align-items:center" }, [h("span", { class: "muted", style: "flex:1" }, "Image sampling"), resSel]),
+      h("div", { style: "display:flex;gap:10px;align-items:center" }, [h("label", { class: "toggle", style: "flex:1" }, [gcb, h("span", {}, "Show image under drawing")]), gop]),
+    );
+  }
+}
+
+function drawGuides(ctx: CanvasRenderingContext2D, v: View) {
+  if (!guide.on || !lastGood?.guides?.length) return;
+  for (const g of lastGood.guides) {
+    const rec = assetRecs.find((a) => a.name === g.name);
+    if (!rec) continue;
+    const key = rec.key + rec.updated;
+    if (!guideBmps.has(key)) {
+      guideBmps.set(key, null);
+      guideBitmap(rec).then((b) => { guideBmps.set(key, b); requestDraw(); });
+      continue;
+    }
+    const b = guideBmps.get(key);
+    if (!b) continue;
+    ctx.save();
+    ctx.globalAlpha = guide.opacity;
+    ctx.globalCompositeOperation = "multiply";
+    ctx.beginPath();
+    ctx.rect(v.ox, v.oy, project.sheet.w * v.scale, project.sheet.h * v.scale);
+    ctx.clip();
+    ctx.drawImage(b, v.ox + g.x * v.scale, v.oy + g.y * v.scale, g.w * v.scale, g.h * v.scale);
+    ctx.restore();
+  }
+}
+
+// drag and drop on PC
+window.addEventListener("dragover", (e) => { e.preventDefault(); });
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const files = [...(e.dataTransfer?.files ?? [])];
+  if (files.length && project) importFiles(files);
+});
 
 // ------------------------------------------------------------------ boot
 (async () => {

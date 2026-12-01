@@ -1,7 +1,8 @@
 // Runs user sketches off the main thread so a bad loop never freezes the app.
 import { transform } from "sucrase";
 import type { LayerStyle, ParamValue, SheetSpec, SketchResult } from "../model";
-import { MODULE, Sketch, beginRun, type SketchDef } from "./api";
+import { MODULE, Sketch, beginRun, setAssets, type SketchDef } from "./api";
+import type { AssetPayload } from "../assets";
 
 export interface RunRequest {
   id: number;
@@ -12,11 +13,15 @@ export interface RunRequest {
   styles: Record<string, Partial<LayerStyle>>;
 }
 
-self.onmessage = (e: MessageEvent<RunRequest>) => {
-  const req = e.data;
+self.onmessage = (e: MessageEvent<RunRequest | { type: "assets"; items: AssetPayload[] }>) => {
+  if ("type" in e.data && e.data.type === "assets") {
+    setAssets(e.data.items);
+    return;
+  }
+  const req = e.data as RunRequest;
   const t0 = performance.now();
   const ctx = beginRun(req.values);
-  const result: SketchResult = { ok: false, log: ctx.log, params: ctx.defs, layers: [], sheet: req.sheet, ms: 0 };
+  const result: SketchResult = { ok: false, log: ctx.log, params: ctx.defs, layers: [], sheet: req.sheet, ms: 0, guides: ctx.guides };
   try {
     const js = transform(req.code, { transforms: ["typescript", "imports"], production: true }).code;
     const mod: { exports: Record<string, unknown> } = { exports: {} };

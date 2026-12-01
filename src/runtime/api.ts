@@ -3,17 +3,38 @@
 
 import type { LayerData, LayerStyle, ParamDef, ParamValue, Polyline, Pt, SheetSpec } from "../model";
 import { makeNoise2, mulberry32 } from "./noise";
+import type { AssetPayload } from "../assets";
+import { FONT_NAMES, ImageSampler, placeRect, textPaths, textWidth, type FitOpts, type TextOpts } from "./inputs";
+import type { Guide } from "../model";
 
 interface RunContext {
   values: Record<string, ParamValue>;
   defs: ParamDef[];
   log: string[];
+  guides: Guide[];
 }
 let ctx: RunContext | null = null;
+let assets = new Map<string, AssetPayload>();
+const samplers = new Map<string, { rect: string; s: ImageSampler }>();
+
+export function setAssets(list: AssetPayload[]) {
+  assets = new Map(list.map((a) => [a.name, a]));
+  samplers.clear();
+}
 
 export function beginRun(values: Record<string, ParamValue>): RunContext {
-  ctx = { values, defs: [], log: [] };
+  ctx = { values, defs: [], log: [], guides: [] };
   return ctx;
+}
+
+function findAsset(name: string, kind: AssetPayload["kind"]): AssetPayload {
+  const a = name ? assets.get(name) : [...assets.values()].find((x) => x.kind === kind);
+  if (!a) {
+    const what = kind === "image" ? "an image" : kind === "svg" ? "an SVG drawing" : "a data file";
+    throw new Error(name ? `No asset called '${name}'. Add it in Assets, or check the name.` : `Add ${what} in Assets first.`);
+  }
+  if (a.kind !== kind) throw new Error(`'${name}' is not ${kind === "image" ? "an image" : kind === "svg" ? "an SVG" : "a data file"}.`);
+  return a;
 }
 
 // ---------------------------------------------------------------- params
@@ -29,7 +50,7 @@ export interface ParamOpts {
 export function param<T extends ParamValue>(name: string, def: T, opts: ParamOpts = {}): T {
   if (!ctx) throw new Error("param() must be called inside sketch()");
   const kind: ParamDef["kind"] =
-    typeof def === "boolean" ? "boolean" : typeof def === "string" ? "color" : "number";
+    typeof def === "boolean" ? "boolean" : typeof def === "string" ? (/^#[0-9a-f]{3,8}$/i.test(def) ? "color" : "asset") : "number";
   if (!ctx.defs.find((d) => d.name === name)) {
     const d: ParamDef = { name, kind, default: def };
     if (kind === "number") {
@@ -158,6 +179,47 @@ export class Sketch {
     return l;
   }
 
+  /** Sample an image from Assets, placed over the sheet. Empty name = the first image. */
+  image(name = "", o: FitOpts = {}): ImageSampler {
+    const a = findAsset(name, "image") as Extract<AssetPayload, { kind: "image" }>;
+    const rect = placeRect(a.w, a.h, o.area ?? this.bounds, o);
+    const key = a.name;
+    const rk = JSON.stringify(rect);
+    let entry = samplers.get(key);
+    if (!entry || entry.rect !== rk) {
+      entry = { rect: rk, s: new ImageSampler(a, rect) };
+      samplers.set(key, entry);
+    }
+    ctx?.guides.push({ name: a.name, ...rect });
+    return entry.s;
+  }
+
+  /** Linework from an SVG in Assets, in mm. Default: true size from the top-left of the drawable area. */
+  svg(name = "", o: FitOpts = {}): { paths: Polyline[]; colors: string[]; layers: string[]; bounds: Bounds } {
+    const a = findAsset(name, "svg") as Extract<AssetPayload, { kind: "svg" }>;
+    const r = placeRect(a.w, a.h, o.area ?? this.bounds, { fit: "none", ...o }, true);
+    const kx = r.w / a.w, ky = r.h / a.h;
+    return {
+      paths: a.paths.map((p) => p.map(([x, y]) => [r.x + x * kx, r.y + y * ky] as Pt)),
+      colors: a.colors,
+      layers: a.layers,
+      bounds: r,
+    };
+  }
+
+  /** Parsed contents of a CSV (rows as objects), JSON or text file in Assets. */
+  data<T = unknown>(name = ""): T {
+    return (findAsset(name, "data") as Extract<AssetPayload, { kind: "data" }>).value as T;
+  }
+
+  /** Single-stroke text (plots as one pen line). (x, y) is the left end of the baseline, in mm. */
+  text(str: string, x: number, y: number, o: TextOpts = {}): Polyline[] {
+    return textPaths(str, x, y, o);
+  }
+  textWidth(str: string, o: TextOpts = {}): number {
+    return textWidth(str, o);
+  }
+
   log(...a: unknown[]): void {
     ctx?.log.push(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "));
   }
@@ -240,7 +302,8 @@ export const geom = {
       let best = -1;
       let bi = -1;
       for (let i = a + 1; i < b; i++) {
-        const d = Math.abs(dx * (p[i][1] - ay) - dy * (p[i][0] - ax)) / n;
+        // closed or near-closed span: fall back to distance from the start point
+        const d = n < 1e-6 ? Math.hypot(p[i][0] - ax, p[i][1] - ay) : Math.abs(dx * (p[i][1] - ay) - dy * (p[i][0] - ax)) / n;
         if (d > best) { best = d; bi = i; }
       }
       if (best > tol) {
@@ -358,10 +421,14 @@ export const trace = {
     for (const dir of [1, -1]) {
       let [x, y] = start;
       const seg: Polyline = [];
+      let pvx = 0, pvy = 0;
       for (let i = 0; i < max; i++) {
         const a = f(x, y);
-        x += dir * step * Math.cos(a);
-        y += dir * step * Math.sin(a);
+        let vx = dir * Math.cos(a), vy = dir * Math.sin(a);
+        if (vx * pvx + vy * pvy < 0) { vx = -vx; vy = -vy; } // keep heading on axial fields
+        pvx = vx; pvy = vy;
+        x += step * vx;
+        y += step * vy;
         if (!geom.inBounds([x, y], o.bounds)) break;
         seg.push([x, y]);
       }
@@ -375,9 +442,11 @@ export const trace = {
   even(
     f: AngleField,
     b: Bounds,
-    o: { separation?: number; step?: number; maxSteps?: number; minPoints?: number; seeds?: number; random?: () => number } = {},
+    o: { separation?: number | ((x: number, y: number) => number); minSeparation?: number; step?: number; maxSteps?: number; minPoints?: number; seeds?: number; random?: () => number } = {},
   ): Polyline[] {
-    const dsep = Math.max(0.3, o.separation ?? 3.4);
+    const sepFn = typeof o.separation === "function" ? o.separation : null;
+    const dsep = Math.max(0.3, sepFn ? o.minSeparation ?? 1 : (o.separation as number | undefined) ?? 3.4);
+    const local = (x: number, y: number) => (sepFn ? Math.max(dsep, sepFn(x, y)) : dsep);
     const step = o.step ?? 1.1;
     const max = o.maxSteps ?? 400;
     const minPts = o.minPoints ?? 12;
@@ -389,9 +458,11 @@ export const trace = {
     const free = (x: number, y: number, own: number) => {
       const cx = Math.floor((x - b.x) / cell);
       const cy = Math.floor((y - b.y) / cell);
-      const lim = (dsep * 0.92) ** 2;
-      for (let j = cy - 1; j <= cy + 1; j++)
-        for (let i = cx - 1; i <= cx + 1; i++) {
+      const ls = local(x, y);
+      const lim = (ls * 0.92) ** 2;
+      const rr = Math.ceil(ls / cell);
+      for (let j = cy - rr; j <= cy + rr; j++)
+        for (let i = cx - rr; i <= cx + rr; i++) {
           const arr = grid.get(j * gw + i);
           if (!arr) continue;
           for (let k = 0; k < arr.length; k += 3) {
@@ -401,7 +472,7 @@ export const trace = {
       return true;
     };
     const out: Polyline[] = [];
-    const nSeeds = o.seeds ?? Math.ceil(((b.w * b.h) / (dsep * dsep)) * 0.6);
+    const nSeeds = o.seeds ?? Math.ceil(((b.w * b.h) / (dsep * dsep)) * (sepFn ? 0.9 : 0.6));
     for (let id = 0; id < nSeeds; id++) {
       const sx = b.x + rnd() * b.w;
       const sy = b.y + rnd() * b.h;
@@ -411,10 +482,14 @@ export const trace = {
         let x = sx;
         let y = sy;
         const seg: Polyline = [];
+        let pvx = 0, pvy = 0;
         for (let i = 0; i < max; i++) {
           const a = f(x, y);
-          x += dir * step * Math.cos(a);
-          y += dir * step * Math.sin(a);
+          let vx = dir * Math.cos(a), vy = dir * Math.sin(a);
+          if (vx * pvx + vy * pvy < 0) { vx = -vx; vy = -vy; }
+          pvx = vx; pvy = vy;
+          x += step * vx;
+          y += step * vy;
           if (!geom.inBounds([x, y], b) || !free(x, y, id)) break;
           seg.push([x, y]);
         }
@@ -444,4 +519,6 @@ export const color = {
   },
 };
 
-export const MODULE = { sketch, param, geom, list, field, trace, color };
+export const fonts = FONT_NAMES;
+
+export const MODULE = { sketch, param, geom, list, field, trace, color, fonts };

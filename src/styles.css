@@ -119,3 +119,6 @@ main.work { flex: 1; display: flex; min-height: 0; position: relative; }
 .brush-editor { position: sticky; top: 0; display: flex; flex-direction: column; gap: 12px; background: var(--panel); }
 .brush-editor .head { display: flex; justify-content: space-between; align-items: baseline; }
 @media (max-width: 900px) { .gallery-split { grid-template-columns: 1fr; } .brush-editor { position: static; } }
+.asset { display: flex; align-items: center; gap: 8px; }
+.athumb { width: 40px; height: 40px; object-fit: cover; background: #0b0b0b; border-radius: 2px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; font-size: 10px; color: var(--text2); }
+.aname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

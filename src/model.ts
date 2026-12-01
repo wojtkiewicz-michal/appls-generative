@@ -20,7 +20,7 @@ export type ParamValue = number | boolean | string;
 
 export interface ParamDef {
   name: string;
-  kind: "number" | "boolean" | "color";
+  kind: "number" | "boolean" | "color" | "asset";
   default: ParamValue;
   min?: number;
   max?: number;
@@ -43,7 +43,32 @@ export interface SketchResult {
   layers: LayerData[];
   sheet: SheetSpec;
   ms: number;
+  guides?: Guide[]; // where images were placed, for the faint guide under the drawing
 }
+
+export interface Guide {
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** A file added to a project: image, SVG drawing or data. */
+export interface AssetRec {
+  key: string; // projectId/name
+  projectId: string;
+  name: string;
+  mime: string;
+  blob: Blob;
+  size: number;
+  updated: number;
+  sha?: string; // git blob sha when synced
+  w?: number; // px for images
+  h?: number;
+}
+
+export type AssetKind = "image" | "svg" | "data";
 
 export interface Project {
   id: string;
@@ -61,6 +86,7 @@ export interface Project {
   exportVersion?: number;
   format?: string; // e.g. "A1"
   track?: Track;
+  assetRes?: number; // long edge in px used for image sampling
   anim?: AnimSettings;
   print?: PrintSettings;
   sync?: SyncState;
