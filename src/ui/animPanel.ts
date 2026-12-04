@@ -4,12 +4,17 @@ import { ORDERS, REVEALS } from "../anim/timeline";
 import { THEMES } from "../audio/score";
 import { clear, h, slider, toggle } from "./dom";
 
-export function renderAnimPanel(sec: HTMLElement, a: AnimSettings, onChange: (rebuild: boolean) => void) {
+export function renderAnimPanel(sec: HTMLElement, a: AnimSettings, onChange: (rebuild: boolean) => void, info: { usesTime?: boolean } = {}) {
   const set = (patch: Partial<AnimSettings>, rebuild = true) => {
     Object.assign(a, patch);
     onChange(rebuild);
-    renderAnimPanel(sec, a, onChange);
+    renderAnimPanel(sec, a, onChange, info);
   };
+  const mode = h("div", { class: "chips", role: "group", "aria-label": "Animation" }, ([[false, "Reveal strokes"], [true, "Motion"]] as const).map(([m, name]) => {
+    const b = h("button", { class: !!a.motion === m ? "on" : "" }, name);
+    b.onclick = () => set({ motion: m });
+    return b;
+  }));
   const orderGrid = h("div", { class: "ogrid", role: "group", "aria-label": "Drawing order" }, ORDERS.map((o) => {
     const on = a.order === o.id || (o.id === "radial-out" && a.order === "radial-in");
     const b = h("button", { class: "ochip" + (on ? " on" : "") }, [h("span", {}, o.name), h("span", { class: "sub" }, o.sub)]);
@@ -41,8 +46,40 @@ export function renderAnimPanel(sec: HTMLElement, a: AnimSettings, onChange: (re
   const reroll = h("button", { class: "btn small" }, "Re-roll music");
   reroll.onclick = () => set({ musicSeed: Math.floor(Math.random() * 10000) }, false);
 
+  const framing = h("div", { class: "chips", role: "group", "aria-label": "Framing" }, (["fit", "fill"] as const).map((f) => {
+    const b = h("button", { class: a.framing === f ? "on" : "" }, f === "fit" ? "Fit sheet" : "Fill frame");
+    b.onclick = () => set({ framing: f });
+    return b;
+  }));
+  const sound = [
+    h("div", { class: "head", style: "margin-top:8px" }, [h("span", { class: "label" }, "Sound"), toggle("On", a.sound, (v) => set({ sound: v }, false))]),
+    themes,
+    slider("Pace", a.pace, 0, 1, 0.01, (v) => (v < 0.33 ? "slow" : v < 0.66 ? "medium" : "lively"), (v) => { a.pace = v; onChange(false); }),
+  ];
+  if (a.motion) {
+    // Motion: the sketch runs again for every frame with s.time; nothing is revealed stroke by stroke
+    const note = info.usesTime
+      ? "The sketch runs again for every frame, with s.time counting the seconds. Everything it draws is shown at once."
+      : "This sketch does not read s.time, so every frame is the same. Use s.time (seconds) in the code to make it move.";
+    clear(sec).append(
+      h("span", { class: "label" }, "Animation"),
+      mode,
+      h("span", { class: "muted", style: "font-size:12px" }, note),
+      toggle("Render with print brushes", a.brushes, (v) => set({ brushes: v })),
+      h("span", { class: "label", style: "margin-top:8px" }, "Timing"),
+      slider("Length", a.length, 3, 120, 1, (v) => `${v} s`, (v) => { a.length = v; onChange(true); }),
+      framing,
+      ...sound,
+      h("span", { class: "muted", style: "font-size:12px" }, "Music is ambient in Motion: it does not follow strokes."),
+      h("div", { style: "display:flex;gap:10px;align-items:center" }, [h("span", { class: "muted" }, "Music seed"), h("span", { class: "mono" }, String(a.musicSeed)), h("span", { class: "spacer" }), reroll]),
+    );
+    return;
+  }
+
   clear(sec).append(
-    h("span", { class: "label" }, "Drawing order"),
+    h("span", { class: "label" }, "Animation"),
+    mode,
+    h("span", { class: "label", style: "margin-top:8px" }, "Drawing order"),
     orderGrid,
     ...extra,
     h("span", { class: "label", style: "margin-top:8px" }, "Each stroke"),
@@ -52,14 +89,8 @@ export function renderAnimPanel(sec: HTMLElement, a: AnimSettings, onChange: (re
     slider("Drawing length", a.length, 3, 120, 1, (v) => `${v} s`, (v) => { a.length = v; onChange(true); }),
     slider("Overlap", a.overlap, 0, 0.95, 0.01, (v) => v.toFixed(2), (v) => { a.overlap = v; onChange(true); }),
     slider("Hold at end", a.hold, 0, 6, 0.5, (v) => `${v} s`, (v) => { a.hold = v; onChange(true); }),
-    h("div", { class: "chips", role: "group", "aria-label": "Framing" }, (["fit", "fill"] as const).map((f) => {
-      const b = h("button", { class: a.framing === f ? "on" : "" }, f === "fit" ? "Fit sheet" : "Fill frame");
-      b.onclick = () => set({ framing: f });
-      return b;
-    })),
-    h("div", { class: "head", style: "margin-top:8px" }, [h("span", { class: "label" }, "Sound"), toggle("On", a.sound, (v) => set({ sound: v }, false))]),
-    themes,
-    slider("Pace", a.pace, 0, 1, 0.01, (v) => (v < 0.33 ? "slow" : v < 0.66 ? "medium" : "lively"), (v) => { a.pace = v; onChange(false); }),
+    framing,
+    ...sound,
     slider("Coupling to drawing", a.coupling, 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`, (v) => { a.coupling = v; onChange(false); }),
     slider("Melody at convergence", a.legibility, 0, 1, 0.01, (v) => `${Math.round(v * 100)}%`, (v) => { a.legibility = v; onChange(false); }),
     h("div", { style: "display:flex;gap:10px;align-items:center" }, [h("span", { class: "muted" }, "Music seed"), h("span", { class: "mono" }, String(a.musicSeed)), h("span", { class: "spacer" }), reroll]),

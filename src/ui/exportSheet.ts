@@ -8,6 +8,8 @@ import { plotLayers, drawPrint } from "../brushes/render";
 import { optimise } from "../plotopt";
 import { buildTimeline } from "../anim/timeline";
 import { renderScore } from "../audio/score";
+import { motionScore } from "../anim/motion";
+import type { LayerData } from "../model";
 import { wavBytes } from "../export/wav";
 import { chips, clear, h, overlay } from "./dom";
 
@@ -26,13 +28,15 @@ const DEFAULTS: Opts = {
   optimise: true, look: "Brushes", masterFormat: "JPEG", dpi: "300", previewEdge: "3000 px", videoSize: "1080 × 1920",
 };
 
-export function openExport(o: { project: Project; result: SketchResult; variant?: string; onVersion: () => void }) {
+export function openExport(o: { project: Project; result: SketchResult; variant?: string; onVersion: () => void; frame?: (t: number) => Promise<LayerData[]> }) {
   const stored = JSON.parse(localStorage.getItem("appls.export2") || "{}");
   const opts: Opts = { ...DEFAULTS, ...stored, files: { ...DEFAULTS.files, ...(stored.files ?? {}) } };
   const persist = () => localStorage.setItem("appls.export2", JSON.stringify(opts));
   const p = o.project;
   const print = p.print ?? EMPTY;
   const anim = { ...DEFAULT_ANIM, ...(p.anim ?? {}) };
+  const motion = anim.motion && !!o.frame;
+  const seconds = motion ? anim.length : anim.length + anim.hold;
   const body = h("div", { class: "body" });
   const go = h("button", { class: "btn primary" }, "Export");
   const cancel = h("button", { class: "btn", style: "display:none" }, "Cancel");
@@ -97,10 +101,12 @@ export function openExport(o: { project: Project; result: SketchResult; variant?
     row("preview", "Preview JPEG", "Lighter file for screens and social media",
       () => [look(), chips(["3000 px", "2048 px", "1080 px"], opts.previewEdge, (v) => { opts.previewEdge = v; persist(); redrawAll(); }, "Long edge")],
       () => `${opts.previewEdge} long edge`),
-    row("video", "Video", videoSupported() ? "Order, reveal, timing and sound come from the Animate track" : "Not available in this browser (no WebCodecs)",
+    row("video", "Video", !videoSupported() ? "Not available in this browser (no WebCodecs)"
+      : motion ? (o.result.usesTime ? "Motion: the sketch runs again for every frame (s.time); length and sound from the Animate track" : "Motion is on, but this sketch does not use s.time, so every frame is the same")
+      : "Order, reveal, timing and sound come from the Animate track",
       () => [chips(["1080 × 1920", "1080 × 1350", "2160 × 3840"], opts.videoSize, (v) => { opts.videoSize = v; persist(); redrawAll(); }, "Size")],
-      () => `${anim.length + anim.hold} s · ${opts.videoSize === "2160 × 3840" ? "exhibition" : opts.videoSize === "1080 × 1350" ? "feed 4:5" : "social 9:16"}`),
-    row("wav", "Soundtrack only", "WAV 48 kHz 24-bit, the same music as the video", () => [], () => `${anim.length + anim.hold} s`),
+      () => `${seconds} s · ${opts.videoSize === "2160 × 3840" ? "exhibition" : opts.videoSize === "1080 × 1350" ? "feed 4:5" : "social 9:16"}`),
+    row("wav", "Soundtrack only", "WAV 48 kHz 24-bit, the same music as the video", () => [], () => `${seconds} s`),
   ];
   body.append(dest, h("section", { style: "display:flex;flex-direction:column;gap:4px" }, [h("span", { class: "label", style: "margin-bottom:6px" }, "Files"), ...fileRows]));
   const results = h("section", { style: "display:flex;flex-direction:column;gap:10px" });
@@ -181,7 +187,7 @@ export function openExport(o: { project: Project; result: SketchResult; variant?
       jobs.push({
         name: `${base}_${tag}_${v}.mp4`, kind: "video", mime: "video/mp4",
         run: async (sink, prog) => {
-          const r = await renderVideo({ sheet: p.sheet, layers: o.result.layers, anim, print, width: w, height: hh, fps: 30, bitrate: w === 2160 ? 45_000_000 : 16_000_000, sink, onProgress: prog, signal });
+          const r = await renderVideo({ sheet: p.sheet, layers: o.result.layers, anim, print, width: w, height: hh, fps: 30, bitrate: w === 2160 ? 45_000_000 : 16_000_000, sink, onProgress: prog, signal, frame: motion ? o.frame : undefined });
           return `${r.video}${r.audio ? " + " + r.audio : anim.sound ? " · no sound encoder in this browser" : ""}`;
         },
       });
@@ -190,6 +196,11 @@ export function openExport(o: { project: Project; result: SketchResult; variant?
       name: `${base}_soundtrack_${v}.wav`, kind: "video", mime: "audio/wav",
       run: async (sink, prog) => {
         prog(0.2, "Composing");
+        if (motion) {
+          const sc = motionScore(anim);
+          await sink(wavBytes(await renderScore(sc)));
+          return `${(sc.length + sc.hold).toFixed(1)} s`;
+        }
         const tl = buildTimeline(o.result.layers, p.sheet, anim, print);
         const buf = await renderScore({ theme: anim.theme, length: tl.length, hold: tl.hold, convergence: tl.convergence, seed: anim.musicSeed, pace: anim.pace, coupling: anim.coupling, legibility: anim.legibility, strokes: tl.strokes.map((st) => ({ t: st.start, len: st.len, layer: st.layer })) });
         await sink(wavBytes(buf));

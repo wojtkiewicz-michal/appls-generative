@@ -4,6 +4,8 @@ import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import type { AnimSettings, LayerData, PrintSettings, SheetSpec } from "../model";
 import { buildTimeline } from "../anim/timeline";
 import { Painter } from "../anim/painter";
+import { drawMotionFrame, motionScore, motionView } from "../anim/motion";
+import type { View } from "../render/draw";
 import { renderScore } from "../audio/score";
 import type { Sink } from "./jpeg";
 
@@ -19,6 +21,8 @@ export interface VideoJob {
   sink: Sink;
   onProgress?: (f: number, label: string) => void;
   signal?: AbortSignal;
+  /** Motion mode: runs the sketch at time t (seconds) and returns what it drew. */
+  frame?: (t: number) => Promise<LayerData[]>;
 }
 
 const AVC = ["avc1.640034", "avc1.640033", "avc1.640028", "avc1.4d0034", "avc1.4d0028", "avc1.42003e", "avc1.42001f"];
@@ -53,8 +57,9 @@ export function videoSupported() {
 export async function renderVideo(job: VideoJob): Promise<{ audio: string | null; video: string }> {
   if (!videoSupported()) throw new Error("This browser has no video encoder (WebCodecs).");
   const { width: W, height: H, fps, anim } = job;
-  const tl = buildTimeline(job.layers, job.sheet, anim, job.print);
-  const total = tl.length + tl.hold;
+  const motion = anim.motion && !!job.frame;
+  const tl = motion ? null : buildTimeline(job.layers, job.sheet, anim, job.print);
+  const total = tl ? tl.length + tl.hold : Math.max(1, anim.length);
   const frames = Math.round(total * fps);
 
   const vc = await pickVideoCodec(W, H, job.bitrate, fps);
@@ -75,17 +80,24 @@ export async function renderVideo(job: VideoJob): Promise<{ audio: string | null
   frame.width = W;
   frame.height = H;
   const fx = frame.getContext("2d")!;
-  const painter = new Painter(W, H, job.sheet, tl, anim, job.layers, job.print);
+  const painter = tl ? new Painter(W, H, job.sheet, tl, anim, job.layers, job.print) : null;
+  let mview: View | null = null;
   for (let f = 0; f < frames; f++) {
     if (job.signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
     if (encErr) throw encErr;
-    painter.draw(fx, f / fps);
+    if (painter) painter.draw(fx, f / fps);
+    else {
+      // Motion: run the sketch for this exact frame time, so the movement is smooth however slow a frame is
+      const layers = await job.frame!(f / fps);
+      mview ??= motionView(W, H, job.sheet, anim, layers);
+      drawMotionFrame(fx, W, H, job.sheet, layers, anim, job.print, mview);
+    }
     const vf = new VideoFrame(frame, { timestamp: Math.round((f * 1e6) / fps), duration: Math.round(1e6 / fps) });
     venc.encode(vf, { keyFrame: f % (fps * 2) === 0 });
     vf.close();
     while (venc.encodeQueueSize > 6) await new Promise((r) => setTimeout(r, 4));
     if (f % 10 === 0) {
-      job.onProgress?.((f / frames) * (ac ? 0.85 : 1), "Rendering frames");
+      job.onProgress?.((f / frames) * (ac ? 0.85 : 1), motion ? `Rendering frame ${f} of ${frames}` : "Rendering frames");
       await new Promise((r) => setTimeout(r, 0));
     }
   }
@@ -94,11 +106,11 @@ export async function renderVideo(job: VideoJob): Promise<{ audio: string | null
 
   if (ac) {
     job.onProgress?.(0.88, "Composing sound");
-    const buf = await renderScore({
+    const buf = await renderScore(tl ? {
       theme: anim.theme, length: tl.length, hold: tl.hold, convergence: tl.convergence, seed: anim.musicSeed,
       pace: anim.pace, coupling: anim.coupling, legibility: anim.legibility,
       strokes: tl.strokes.map((s) => ({ t: s.start, len: s.len, layer: s.layer })),
-    });
+    } : motionScore(anim));
     job.onProgress?.(0.94, "Encoding sound");
     const aenc = new AudioEncoder({
       output: (chunk, meta) => {

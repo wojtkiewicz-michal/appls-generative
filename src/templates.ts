@@ -1,4 +1,5 @@
 // Starter sketches offered when creating a project.
+import komorebi from "./templates/komorebi.txt?raw";
 
 export const TEMPLATES: Record<string, string> = {
   "Flow field": `// Flow field · evenly spaced streamlines, two pens
@@ -139,4 +140,5 @@ export default sketch((s) => {
   }
 })
 `,
+  "Komorebi (motion)": komorebi,
 };

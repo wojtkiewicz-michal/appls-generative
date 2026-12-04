@@ -67,7 +67,11 @@ export function openNewProject(o: { create: (p: Project) => Promise<void> }) {
         h("span", { class: "muted" }, "Size"), h("div", { style: "display:flex;gap:8px;align-items:center" }, [wIn, h("span", { class: "muted" }, "×"), hIn, h("span", { class: "muted" }, "mm")]),
         h("span", { class: "muted" }, "Margin"), h("div", { style: "display:flex;gap:8px;align-items:center" }, [mIn, h("span", { class: "muted" }, "mm")]),
         h("span", { class: "muted" }, "Paper"), paperRow,
-        h("span", { class: "muted" }, "Start from"), chips(Object.keys(TEMPLATES), template, (v) => (template = v), "Template"),
+        h("span", { class: "muted" }, "Start from"), chips(Object.keys(TEMPLATES), template, (v) => {
+          template = v;
+          // Komorebi draws only light: start it on black paper
+          if (v.startsWith("Komorebi")) { paper = "#1A1A1A"; drawPapers(); }
+        }, "Template"),
       ]),
       h("div", {}, [create]),
     ]),

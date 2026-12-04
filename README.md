@@ -10,6 +10,7 @@ Tracks (switch at the top)
 - **Plot**: exactly what the plotter draws. Brushes become real lines (hand-drawn wobble, dashes, contour-hatched width profiles, dry-brush bristles); every colour becomes its own pen layer. Plot time for what is on screen, per pen.
 - **Print**: simulated media for giclée prints: 55 brushes (line weights, dashes, hand-drawn, modulated and one-sided, dry media and charcoal, sumi ink, watercolour with calm or lively blooms), brush gallery with live swatches and a parameter editor, colour per layer: single, palette (random per curve, by position, by length, seeded) or from code, palette generator (complementary, split, triadic, analogous).
 - **Animate**: 9:16 preview with play, pause and scrub, with sound. 10 drawing orders (code, plot, sweep at any angle, radial out/in, growth, multi-seed, by length, by pen, shuffled, custom key from code), 6 reveals (appear, fade, draw on, from middle, wipe, ink build-up), length, overlap, hold, fit sheet or fill frame, optional print brushes.
+  - **Motion** (Animate › Animation › Motion): instead of revealing strokes, the sketch runs again for every frame with `s.time` in seconds, and each frame shows everything it drew (wind in leaves, drifting fields). The preview drops frames on slow sketches; the video export renders every frame at 30 fps. Length, framing, brushes and sound (ambient in Motion) come from the Animate track. Template: "Komorebi (motion)".
 
 Sound: five themes (Phase Garden, Circuit Weather, Slow Bloom, Felt and Circuit, Late Room). Minimal and abstract; fragments shaped by the drawing, legible phrases only at convergence moments; it begins with the first mark, resolves on the last strokes, then the hold lets it decay. Pace, coupling, melody at convergence, music seed.
 
@@ -34,6 +35,8 @@ export default sketch({ layers: { Ink: { color: '#1c1b19', width: 0.3 } } }, (s)
   // s.random(a, b), s.randInt(a, b), s.pick(arr), s.gauss(), s.noise(x, y)
   // s.layer('Ink').add(polyline | polylines)   polyline = [[x, y], ...]
   // s.log(...)
+  // s.time: seconds into a Motion animation (0 for plots, prints and stills); s.motion: true while rendering Motion
+  // s.memo(key, () => heavySetUp()): computed once and reused between runs while code, seed, sheet and key match
 })
 ```
 

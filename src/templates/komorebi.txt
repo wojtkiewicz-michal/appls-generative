@@ -1,0 +1,517 @@
+// Komorebi · pixelated dappled light on the ground, in perspective. Only the light is drawn: darkness is the
+// background (dark print media, or light pens on black paper).
+// Light comes from 2 or 3 overlapping canopy layers (a soft high canopy, a mid canopy and sharp sun discs, the
+// pinhole images of the sun), cut by optional branch shadows. The field is sampled on a perspective grid laid on the
+// ground; the marks sit on a flat grid square to the sheet and shrink with distance (or, optionally, on a grid laid
+// on the ground in perspective). Brightness is quantised into 1 to 5 pens: soft
+// layers pass through the dim pens (blurred edges), sharp ones jump straight to the bright pens (crisp edges).
+// Variations: the app's Seed button gives a new view, sun and wind direction and pattern (when "View · random from
+// seed" is on; switch it off to set them by hand). Wind: plots and prints show one frozen frame ("Wind · moment"); in
+// the Animate track choose Motion and the wind blows (s.time), in the preview and in the video export. The Komorebi
+// prototype page shares this core.
+// Marks: pixels (one zigzag stroke each, filled at the pen width), dashes (one line each) or points (a pen tap, or a
+// spiral that fills the dot when it is wider than the pen).
+import { sketch, param } from 'appls'
+// ==================================================================== Komorebi core (shared by the APPLS sketch and the live prototype)
+// Dappled light on a ground plane seen in perspective. Only the light is generated; darkness is the background.
+// Light = 2 or 3 overlapping canopy layers, as in real dapples:
+//   high canopy  large, soft (blurred) patches
+//   mid canopy   medium patches, moderately sharp
+//   sun discs    small sharp pinhole images of the sun (ellipses stretched along the sun azimuth), in clusters
+// plus optional branch shadows cutting through. The field is sampled on a perspective grid laid on the ground, so
+// pixels and dashes shrink and foreshorten with depth. Brightness is quantised into 1 to 5 colours: soft layers pass
+// through the dim colours (blurred edges), sharp layers jump straight to the bright ones (crisp edges).
+// Wind: leaves passing over the light. Every spot flickers on its own jittered clock: most dim a little, a few go
+// dark, and some hidden gaps open for a moment. A gust wave with organic jitter travels along the wind direction and
+// decides where the flutter is strongest. The pattern itself only sways a little (water-like sway is kept low).
+
+type CPt = [number, number]
+interface CBounds { x: number; y: number; w: number; h: number }
+
+interface DParams {
+  pitch: number; roll: number; fov: number // camera, degrees
+  sunAz: number; elong: number; scale: number // light pattern on the ground (scale in camera heights)
+  layers: number // 2 = high canopy + sun discs, 3 = + mid canopy
+  coverage: number // 0..1 density of light
+  blur: number // 0..1 weight and softness of the high canopy layer
+  discs: number // 0..1 weight of the sharp sun discs
+  branches: number // 0..1
+  depthFade: number // 0..1
+  nColours: number // 1..5
+  cellMm: number; minCellMm: number; gap: number // grid
+  perspGrid: boolean // true: grid laid on the ground in perspective; false: flat grid square to the sheet
+  depthSize: number // flat grid: how strongly mark size falls off with distance
+  mark: number // 0 pixels, 1 dashes, 2 points
+  pointSize: number; pointJitter: number // point diameter as a share of the cell width; random offset within the cell
+  hatchAngle: number; hatchLen: number; hatchOnGround: boolean
+  sizeByLight: number // 0..1 dim marks are smaller
+  dither: number // 0..1
+  windDir: number; windAmp: number; windSpeed: number; windWave: number; windJitter: number; gust: number; rock: number
+  flicker: number; flickerSpeed: number; flickerDeep: number; flickerAppear: number // leaves passing over the light
+}
+
+interface Scene {
+  P: DParams
+  n: number // cells
+  gx: Float32Array; gz: Float32Array // ground centre
+  quad: Float32Array // 8 per cell, screen mm (full-size cell, before gap and size scaling)
+  cx: Float32Array; cy: Float32Array // screen centre
+  hat: Float32Array // 4 per cell: hatch end offsets from the centre (screen mm), at full length
+  dN: Float32Array // 0 near .. 1 far
+  wMm: Float32Array // cell screen width (mm), for line widths
+  hMm: Float32Array // cell screen height (mm)
+  hash: Float32Array
+  info: string
+  // pattern internals
+  noise: (x: number, y: number) => number
+  L: { scale: number; soft: number; weight: number; wind: number; lag: number; ox: number; oy: number; kind: number }[]
+  discCache: Map<number, number[] | null>
+  sunC: number; sunS: number; windC: number; windS: number
+  brScale: number; brC: number; brS: number; brOx: number
+}
+
+const MAX_CELLS = 90000
+
+function mulberry(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function hash2(i: number, j: number, k: number): number {
+  let h = Math.imul(i | 0, 374761393) ^ Math.imul(j | 0, 668265263) ^ Math.imul(k | 0, 2147483647)
+  h = Math.imul(h ^ (h >>> 13), 1274126177)
+  h ^= h >>> 16
+  return (h >>> 0) / 4294967296
+}
+
+function makeNoise(seed: number): (x: number, y: number) => number {
+  const r = mulberry(seed)
+  const perm = Array.from({ length: 256 }, (_, i) => i)
+  for (let i = 255; i > 0; i--) { const j = Math.floor(r() * (i + 1)); const t = perm[i]; perm[i] = perm[j]; perm[j] = t }
+  const p = new Uint8Array(512)
+  for (let i = 0; i < 512; i++) p[i] = perm[i & 255]
+  const gxv = new Float32Array(256), gyv = new Float32Array(256)
+  for (let i = 0; i < 256; i++) { const a = r() * Math.PI * 2; gxv[i] = Math.cos(a); gyv[i] = Math.sin(a) }
+  return (x, y) => {
+    const xi = Math.floor(x), yi = Math.floor(y)
+    const xf = x - xi, yf = y - yi
+    const X = xi & 255, Y = yi & 255
+    const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10), v = yf * yf * yf * (yf * (yf * 6 - 15) + 10)
+    const aa = p[p[X] + Y], ab = p[p[X] + Y + 1], ba = p[p[X + 1] + Y], bb = p[p[X + 1] + Y + 1]
+    const n00 = gxv[aa] * xf + gyv[aa] * yf
+    const n10 = gxv[ba] * (xf - 1) + gyv[ba] * yf
+    const n01 = gxv[ab] * xf + gyv[ab] * (yf - 1)
+    const n11 = gxv[bb] * (xf - 1) + gyv[bb] * (yf - 1)
+    const x1 = n00 + (n10 - n00) * u, x2 = n01 + (n11 - n01) * u
+    return (x1 + (x2 - x1) * v) * 1.45
+  }
+}
+
+const smooth = (a: number, b: number, x: number) => {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)))
+  return t * t * (3 - 2 * t)
+}
+
+/** A random view and pattern (what the Random button sets). */
+function randomScene(seed: number): Partial<DParams> {
+  const r = mulberry((seed * 7 + 1) >>> 0)
+  return {
+    pitch: Math.round(28 + r() * 44),
+    roll: r() < 0.3 ? 0 : Math.round((r() * 2 - 1) * 18),
+    fov: Math.round(36 + r() * 24),
+    sunAz: Math.round(r() * 360),
+    elong: +(1 + r() * 1.2).toFixed(2),
+    scale: +(0.14 + r() * 0.18).toFixed(3),
+    windDir: Math.round(r() * 360),
+  }
+}
+
+function buildScene(P: DParams, B: CBounds, seed: number): Scene {
+  const D2R = Math.PI / 180
+  const rr = P.roll * D2R, cr = Math.cos(rr), sr = Math.sin(rr)
+  // pre-roll extent that covers the working area once rotated
+  const Wr = Math.abs(cr) * B.w + Math.abs(sr) * B.h
+  const Hr = Math.abs(sr) * B.w + Math.abs(cr) * B.h
+  const F = Hr / 2 / Math.tan((P.fov * D2R) / 2)
+  // keep the horizon above the frame
+  const minPitch = Math.atan(Hr / 2 / F) / D2R + 4
+  const pitch = Math.min(88, Math.max(P.pitch, minPitch))
+  const ph = pitch * D2R, sp = Math.sin(ph), cp = Math.cos(ph)
+  const H = 1
+  const Zat = (y: number) => { const t = H / (y * cp + F * sp); return t * (-y * sp + F * cp) }
+  const dc = (Z: number) => H * sp + Z * cp
+  const Zmin = Zat(Hr / 2), Zmax = Math.min(Zat(-Hr / 2), 80)
+  const ox = B.x + B.w / 2, oy = B.y + B.h / 2
+  const proj = (X: number, Z: number, out: number[], o: number) => {
+    const d = dc(Z)
+    const x = (F * X) / d, y = (-F * (Z * sp - H * cp)) / d
+    out[o] = ox + x * cr - y * sr
+    out[o + 1] = oy + x * sr + y * cr
+  }
+  const dNear = dc(Zmin), dFar = dc(Zmax)
+  const lnN = Math.log(dNear), lnF = Math.log(dFar)
+
+  let cell = P.cellMm
+  let gxA: number[] = [], gzA: number[] = [], quadA: number[] = [], dnA: number[] = [], wA: number[] = [], ijA: number[] = []
+  const tmp = [0, 0, 0, 0, 0, 0, 0, 0]
+  const inside = (x: number, y: number) => x >= B.x && x <= B.x + B.w && y >= B.y && y <= B.y + B.h
+  for (let attempt = 0; attempt < 8; attempt++) {
+    gxA = []; gzA = []; quadA = []; dnA = []; wA = []; ijA = []
+    const minC = Math.max(P.minCellMm, 0.05)
+    let over = false
+    if (!P.perspGrid) {
+      // flat grid, square to the sheet: each cell looks up the ground point under it, and only the mark size
+      // follows the distance (near marks fill the cell, far ones shrink towards the smallest mark)
+      const nx = Math.floor(B.w / cell), ny = Math.floor(B.h / cell)
+      if (nx * ny > MAX_CELLS) { cell *= 1.25; continue }
+      const x0 = B.x + (B.w - nx * cell) / 2 + cell / 2, y0 = B.y + (B.h - ny * cell) / 2 + cell / 2
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+        const cx = x0 + i * cell, cy = y0 + j * cell
+        const dx = cx - ox, dy = cy - oy
+        const xp = dx * cr + dy * sr, yp = -dx * sr + dy * cr
+        const den = yp * cp + F * sp
+        if (den <= 1e-6) continue
+        const t = H / den, X = t * xp, Z = t * (-yp * sp + F * cp)
+        const d = dc(Z)
+        const side = Math.min(cell, Math.max(minC, cell * Math.pow(Math.min(1, dNear / d), P.depthSize)))
+        const hs = side / 2
+        gxA.push(X); gzA.push(Z)
+        quadA.push(cx - hs, cy - hs, cx + hs, cy - hs, cx + hs, cy + hs, cx - hs, cy + hs)
+        dnA.push(Math.min(1, Math.max(0, (Math.log(d) - lnN) / (lnF - lnN || 1))))
+        wA.push(side)
+        ijA.push(i, j)
+      }
+      break
+    }
+    const g = (cell * dNear) / F
+    let Z = Zmin - g, row = 0
+    while (Z < Zmax + g && !over) {
+      const d = dc(Z)
+      const gz = Math.max(g, (minC * d * d) / (F * H))
+      const gxx = Math.max(g, (minC * d) / F)
+      const Xmax = ((Wr / 2) * dc(Z + gz)) / F + gxx
+      const i0 = Math.floor(-Xmax / gxx), i1 = Math.ceil(Xmax / gxx)
+      for (let i = i0; i <= i1; i++) {
+        const X0 = i * gxx, X1 = X0 + gxx
+        proj(X0, Z, tmp, 0); proj(X1, Z, tmp, 2); proj(X1, Z + gz, tmp, 4); proj(X0, Z + gz, tmp, 6)
+        if (!inside(tmp[0], tmp[1]) || !inside(tmp[2], tmp[3]) || !inside(tmp[4], tmp[5]) || !inside(tmp[6], tmp[7])) continue
+        const Xc = X0 + gxx / 2, Zc = Z + gz / 2
+        gxA.push(Xc); gzA.push(Zc)
+        quadA.push(...tmp)
+        dnA.push(Math.min(1, Math.max(0, (Math.log(dc(Zc)) - lnN) / (lnF - lnN || 1))))
+        wA.push(Math.hypot(tmp[2] - tmp[0], tmp[3] - tmp[1]))
+        ijA.push(i, row)
+      }
+      Z += gz; row++
+      if (gxA.length > MAX_CELLS) over = true
+    }
+    if (!over) break
+    cell *= 1.25
+  }
+  const n = gxA.length
+  const S: Scene = {
+    P, n,
+    gx: Float32Array.from(gxA), gz: Float32Array.from(gzA), quad: Float32Array.from(quadA),
+    cx: new Float32Array(n), cy: new Float32Array(n), hat: new Float32Array(n * 4),
+    dN: Float32Array.from(dnA), wMm: Float32Array.from(wA), hMm: new Float32Array(n), hash: new Float32Array(n),
+    info: `${n} cells, ${P.perspGrid ? 'perspective grid, ' + cell.toFixed(2) + ' mm at the front' : 'flat grid, ' + cell.toFixed(2) + ' mm'}${cell > P.cellMm + 1e-6 ? ' (enlarged to stay under the cell limit)' : ''}, pitch ${pitch.toFixed(0)}°`,
+    noise: makeNoise(seed), L: [], discCache: new Map(),
+    sunC: Math.cos(P.sunAz * D2R), sunS: Math.sin(P.sunAz * D2R),
+    windC: Math.cos(P.windDir * D2R), windS: Math.sin(P.windDir * D2R),
+    brScale: 0, brC: 1, brS: 0, brOx: 0,
+  }
+  const ha = P.hatchAngle * D2R
+  const hb = [0, 0, 0, 0]
+  for (let k = 0; k < n; k++) {
+    const q = k * 8
+    S.cx[k] = (S.quad[q] + S.quad[q + 2] + S.quad[q + 4] + S.quad[q + 6]) / 4
+    S.cy[k] = (S.quad[q + 1] + S.quad[q + 3] + S.quad[q + 5] + S.quad[q + 7]) / 4
+    S.hash[k] = hash2(ijA[k * 2], ijA[k * 2 + 1], seed)
+    S.hMm[k] = Math.hypot((S.quad[q + 6] + S.quad[q + 4] - S.quad[q] - S.quad[q + 2]) / 2, (S.quad[q + 7] + S.quad[q + 5] - S.quad[q + 1] - S.quad[q + 3]) / 2)
+    if (P.hatchOnGround) {
+      // dash lying on the ground: project its ends, so it foreshortens with depth
+      const gw = (S.wMm[k] * dc(S.gz[k])) / F // ground width of this cell
+      const L = gw * 0.5
+      proj(S.gx[k] - Math.cos(ha) * L, S.gz[k] - Math.sin(ha) * L, hb, 0)
+      proj(S.gx[k] + Math.cos(ha) * L, S.gz[k] + Math.sin(ha) * L, hb, 2)
+      S.hat[k * 4] = hb[0] - S.cx[k]; S.hat[k * 4 + 1] = hb[1] - S.cy[k]
+      S.hat[k * 4 + 2] = hb[2] - S.cx[k]; S.hat[k * 4 + 3] = hb[3] - S.cy[k]
+    } else {
+      const L = S.wMm[k] * 0.5, a = -ha + (P.perspGrid ? rr : 0)
+      S.hat[k * 4] = -Math.cos(a) * L; S.hat[k * 4 + 1] = -Math.sin(a) * L
+      S.hat[k * 4 + 2] = Math.cos(a) * L; S.hat[k * 4 + 3] = Math.sin(a) * L
+    }
+  }
+  // canopy layers, varied by the seed
+  const r = mulberry((seed * 131 + 17) >>> 0)
+  const s = P.scale
+  const blurL = { scale: s * (1.7 + r() * 0.6), soft: 0.12 + 0.26 * P.blur, weight: 0.3 + 0.45 * P.blur, wind: 0.6, lag: 0, ox: r() * 900, oy: r() * 900, kind: 0 }
+  const midL = { scale: s * (0.9 + r() * 0.25), soft: 0.1 + r() * 0.06, weight: 0.95, wind: 0.85, lag: 0.9 + r(), ox: r() * 900, oy: r() * 900, kind: 0 }
+  const discL = { scale: s * (0.3 + r() * 0.15), soft: 0.12, weight: P.discs, wind: 0.9, lag: 2 + r() * 1.5, ox: r() * 900, oy: r() * 900, kind: 1 }
+  S.L = P.layers >= 3 ? [blurL, midL, discL] : [blurL, discL]
+  S.brScale = s * (1.4 + r() * 0.8)
+  const ba = r() * Math.PI
+  S.brC = Math.cos(ba); S.brS = Math.sin(ba); S.brOx = r() * 900
+  return S
+}
+
+interface Frame { level: Int8Array; size: Float32Array; rock: Float32Array }
+
+function newFrame(S: Scene): Frame {
+  return { level: new Int8Array(S.n), size: new Float32Array(S.n), rock: new Float32Array(S.n) }
+}
+
+/** Smooth 3D value noise in about [-1, 1]; the third axis is time, so the flicker stays in place (no drift). */
+function vnoise3(x: number, y: number, z: number): number {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z)
+  const xf = x - xi, yf = y - yi, zf = z - zi
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf), w = zf * zf * (3 - 2 * zf)
+  const h = (a: number, b: number, c: number) => hash2(a, b + c * 7919, c * 104729 + 3)
+  const x00 = h(xi, yi, zi) + (h(xi + 1, yi, zi) - h(xi, yi, zi)) * u
+  const x10 = h(xi, yi + 1, zi) + (h(xi + 1, yi + 1, zi) - h(xi, yi + 1, zi)) * u
+  const x01 = h(xi, yi, zi + 1) + (h(xi + 1, yi, zi + 1) - h(xi, yi, zi + 1)) * u
+  const x11 = h(xi, yi + 1, zi + 1) + (h(xi + 1, yi + 1, zi + 1) - h(xi, yi + 1, zi + 1)) * u
+  const y0 = x00 + (x10 - x00) * v, y1 = x01 + (x11 - x01) * v
+  return (y0 + (y1 - y0) * w) * 2 - 1
+}
+
+/** Light at every cell at time t (seconds). */
+function evalFrame(S: Scene, t: number, F: Frame): number {
+  const P = S.P, nz = S.noise
+  const lam = Math.max(0.05, P.windWave), amp = P.windAmp
+  const thBase = 0.6 - P.coverage * 1.2
+  const nCol = Math.max(1, Math.min(5, Math.round(P.nColours)))
+  const tMin = 0.24
+  // leaf-sized flicker cells on the ground, and the flicker clock
+  const leaf = Math.max(0.01, P.scale * 0.45)
+  const ft = P.flickerSpeed * t
+  // rare deep flickers: the share of spots that can go fully dark
+  const deepThr = 0.92 - 0.6 * P.flickerDeep
+  let lit = 0
+  for (let k = 0; k < S.n; k++) {
+    const X = S.gx[k], Z = S.gz[k]
+    // ---- wind: a gust wave travels along the wind direction; it does not move the light much (sway is small),
+    // it decides where and when leaves flutter. Jitter bends the wave front so it never reads as a regular ripple.
+    const al = X * S.windC + Z * S.windS, cr = -X * S.windS + Z * S.windC
+    const jit = P.windJitter * nz(X * (1.3 / lam) + 31 + t * 0.12, Z * (1.3 / lam) - 17 - t * 0.07)
+    const ph = 2 * Math.PI * ((al - P.windSpeed * t) / lam) + jit * 2.6
+    const gEnv = Math.max(0, 1 + P.gust * 1.3 * nz(al / (4 * lam) - (P.windSpeed * t) / (4 * lam) + 5.3, cr / (3 * lam) + 2.1))
+    // flutter: always a little, more as the gust passes
+    const env = Math.min(1.6, (0.35 + 0.65 * (0.5 + 0.5 * Math.sin(ph))) * (0.6 + 0.4 * gEnv))
+    // per-place flicker signals, each on its own jittered clock (time is the third noise axis: no drift)
+    const lu = X / leaf, lv = Z / leaf
+    const tj = ft * (0.75 + 0.5 * (0.5 + 0.5 * nz(lu * 0.21 + 70, lv * 0.21 - 70))) // local speed varies
+    const oMild = vnoise3(lu, lv, tj)
+    const oDeep = vnoise3(lu * 0.7 + 50.3, lv * 0.7 - 11.9, tj * 0.8 + 17)
+    const oAppear = vnoise3(lu * 0.8 - 23.1, lv * 0.8 + 41.7, tj * 0.9 + 33)
+    // most light dims a little, a few spots go dark
+    const mild = P.flicker * 0.34 * (0.5 + 0.5 * oMild) * env
+    const deep = P.flickerDeep > 0 ? 0.95 * smooth(deepThr, deepThr + 0.12, oDeep) * Math.min(1, env) : 0
+    const gain = Math.max(0, 1 - mild - deep)
+    // light just below the edge of a patch can break through for a moment
+    const appear = P.flickerAppear * 0.3 * smooth(0.35, 0.75, oAppear) * Math.min(1, env)
+    // ---- canopy layers
+    let dark = 1
+    for (let li = 0; li < S.L.length; li++) {
+      const L = S.L[li]
+      const sig = Math.sin(ph + L.lag) * gEnv
+      const sig2 = Math.sin(ph * 1.63 + L.lag * 2.1 + jit) * gEnv
+      const dx = amp * L.wind * (sig * S.windC - 0.35 * sig2 * S.windS)
+      const dz = amp * L.wind * (sig * S.windS + 0.35 * sig2 * S.windC)
+      // into pattern space: rotate to the sun azimuth, compress along it (elliptical sun images)
+      const Xs = X + dx, Zs = Z + dz
+      let u = (Xs * S.sunC + Zs * S.sunS) / (P.elong * L.scale)
+      let v = (-Xs * S.sunS + Zs * S.sunC) / L.scale
+      let val: number
+      if (L.kind === 0) {
+        const f = (nz(u + L.ox, v + L.oy) + 0.5 * nz(2.03 * u - L.oy, 2.03 * v + L.ox)) / 1.5 + appear * L.soft * 2
+        val = smooth(thBase - L.soft, thBase + L.soft, f) * gain
+      } else {
+        u += L.ox; v += L.oy
+        const ci = Math.floor(u), cj = Math.floor(v)
+        val = 0
+        for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+          const key = (ci + di) * 73856093 ^ (cj + dj) * 19349663
+          let d = S.discCache.get(key)
+          if (d === undefined) {
+            // a sun disc exists where the canopy has a gap (clustered by low-frequency noise); a share of the
+            // places without one hold a hidden gap that the wind can open for a moment
+            const cl = nz((ci + di) * 0.23 + 400, (cj + dj) * 0.23 - 400)
+            const shown = cl >= 0.5 - P.coverage * 1.1
+            const h1 = hash2(ci + di, cj + dj, 11), h2 = hash2(ci + di, cj + dj, 23), h3 = hash2(ci + di, cj + dj, 37)
+            const h4 = hash2(ci + di, cj + dj, 41), h5 = hash2(ci + di, cj + dj, 53), h6 = hash2(ci + di, cj + dj, 67)
+            if (!shown && h6 > 0.35) d = null
+            // position, radius, phase, brightness, softness, flicker class, shown (1) or hidden (0)
+            else d = [ci + di + 0.5 + (h1 - 0.5) * 0.9, cj + dj + 0.5 + (h2 - 0.5) * 0.9, 0.14 + 0.32 * h3 * h3, h1 * 97, 0.65 + 0.35 * h4, 0.04 + 0.4 * h5 * h5, h6, shown ? 1 : 0]
+            S.discCache.set(key, d)
+          }
+          if (!d) continue
+          const dd = Math.hypot(u - d[0], v - d[1]) / d[2]
+          if (dd > 1 + d[5] + L.soft * 0.3) continue
+          // each gap flickers on its own jittered clock as leaves pass over it
+          const o = vnoise3(d[0] * 0.37, d[1] * 0.37, ft * (0.7 + 0.6 * d[4]) + d[3])
+          let g: number
+          if (d[7]) {
+            const strong = d[6] < 0.5 * P.flickerDeep ? 0.95 * smooth(0.05, 0.6, o) : 0
+            g = Math.max(0, 1 - P.flicker * 0.32 * (0.5 + 0.5 * o) * env - strong * Math.min(1, env))
+          } else g = P.flickerAppear * smooth(0.3, 0.75, o) * Math.min(1, env)
+          const lvl = g * d[4] * smooth(1 + d[5] + L.soft * 0.3, 1 - d[5], dd)
+          if (lvl > val) val = lvl
+        }
+      }
+      dark *= 1 - L.weight * val
+    }
+    let I = 1 - dark
+    // ---- branch shadows (thin dark ridges), they sway with the high canopy
+    if (P.branches > 0 && I > 0) {
+      const sig = Math.sin(ph) * gEnv
+      const bx = X + amp * 0.6 * sig * S.windC, bz = Z + amp * 0.6 * sig * S.windS
+      const bu = (bx * S.brC + bz * S.brS) / S.brScale, bv = (-bx * S.brS + bz * S.brC) / (S.brScale * 2.5)
+      const b = Math.abs(nz(bu + S.brOx, bv) + 0.45 * nz(2.1 * bu, 2.1 * bv - S.brOx))
+      I *= 1 - P.branches * (1 - smooth(0.02, 0.09, b))
+    }
+    I *= 1 - P.depthFade * Math.pow(S.dN[k], 0.85)
+    const h = S.hash[k]
+    if (I + P.dither * 0.18 * (h - 0.5) < tMin) { F.level[k] = -1; continue }
+    const Ip = Math.pow(Math.min(1, Math.max(0, (I - tMin) / (1 - tMin))), 0.75)
+    F.level[k] = Math.min(nCol - 1, Math.max(0, Math.floor(Ip * nCol + P.dither * (h - 0.5))))
+    F.size[k] = 1 - P.sizeByLight * (1 - Ip) * 0.7
+    // dashes flutter with the same signal as the light
+    F.rock[k] = P.rock * 0.3 * oMild * env
+    lit++
+  }
+  return lit
+}
+
+/** Screen geometry of one mark: 8 numbers (quad) for pixels, 4 (segment ends) for dashes, 3 (x, y, radius) for points. */
+function markGeom(S: Scene, F: Frame, k: number, out: number[]): void {
+  const P = S.P, cx = S.cx[k], cy = S.cy[k]
+  if (P.mark === 2) {
+    // round dot, smaller with depth and with dim light; the offset is fixed per cell, so points never flicker
+    const h = S.hash[k], j = P.pointJitter
+    out[0] = cx + (((h * 97.13) % 1) - 0.5) * j * S.wMm[k]
+    out[1] = cy + (((h * 53.71) % 1) - 0.5) * j * S.hMm[k]
+    out[2] = 0.5 * P.pointSize * F.size[k] * S.wMm[k]
+  } else if (P.mark === 0) {
+    const f = (1 - P.gap) * F.size[k], q = k * 8
+    for (let c = 0; c < 4; c++) {
+      out[c * 2] = cx + (S.quad[q + c * 2] - cx) * f
+      out[c * 2 + 1] = cy + (S.quad[q + c * 2 + 1] - cy) * f
+    }
+  } else {
+    const f = P.hatchLen * F.size[k], a = F.rock[k], ca = Math.cos(a), sa = Math.sin(a)
+    for (let e = 0; e < 2; e++) {
+      const hx = S.hat[k * 4 + e * 2] * f, hy = S.hat[k * 4 + e * 2 + 1] * f
+      out[e * 2] = cx + hx * ca - hy * sa
+      out[e * 2 + 1] = cy + hx * sa + hy * ca
+    }
+  }
+}
+
+// ==================================================================== APPLS sketch
+export default sketch((s) => {
+  const t0 = Date.now()
+  // ---------------------------------------------------------------- parameters
+  const randomView = param('View · random from seed (Seed button = new view)', true)
+  const rv = randomScene(s.seed >>> 0)
+  const P: DParams = {
+    pitch: randomView ? rv.pitch! : param('View · camera tilt (90 = straight down)', 45, { min: 20, max: 88, step: 1, unit: '°' }),
+    roll: randomView ? rv.roll! : param('View · roll', 8, { min: -30, max: 30, step: 1, unit: '°' }),
+    fov: randomView ? rv.fov! : param('View · lens (field of view)', 48, { min: 25, max: 75, step: 1, unit: '°' }),
+    sunAz: randomView ? rv.sunAz! : param('Light · sun direction', 30, { min: 0, max: 360, step: 1, unit: '°' }),
+    elong: randomView ? rv.elong! : param('Light · sun stretch', 1.5, { min: 1, max: 3, step: 0.01 }),
+    scale: randomView ? rv.scale! : param('Light · patch scale', 0.22, { min: 0.06, max: 0.5, step: 0.005 }),
+    windDir: randomView ? rv.windDir! : param('Wind · direction', 20, { min: 0, max: 360, step: 1, unit: '°' }),
+    coverage: param('Light · density', 0.38, { min: 0, max: 1, step: 0.01 }),
+    layers: param('Light · canopy layers (2 or 3)', 3, { min: 2, max: 3, step: 1 }),
+    blur: param('Light · soft (blurred) layer', 0.6, { min: 0, max: 1, step: 0.01 }),
+    discs: param('Light · sharp sun discs', 1, { min: 0, max: 1, step: 0.01 }),
+    branches: param('Light · branch shadows', 0.3, { min: 0, max: 1, step: 0.01 }),
+    depthFade: param('Light · fade with depth', 0.35, { min: 0, max: 1, step: 0.01 }),
+    nColours: param('Pens · light colours (1 to 5)', 5, { min: 1, max: 5, step: 1 }),
+    mark: param('Marks · 0 pixels, 1 dashes, 2 points', 0, { min: 0, max: 2, step: 1 }),
+    pointSize: param('Points · size (share of cell)', 0.7, { min: 0.1, max: 1.4, step: 0.01 }),
+    pointJitter: param('Points · scatter', 0.35, { min: 0, max: 1, step: 0.01 }),
+    perspGrid: param('Grid · in perspective (laid on the ground)', false),
+    cellMm: param('Grid · size', 1.8, { min: 0.6, max: 6, step: 0.1, unit: 'mm' }),
+    depthSize: param('Grid · size falloff with distance (flat grid)', 1, { min: 0, max: 2, step: 0.01 }),
+    minCellMm: param('Grid · smallest mark at back', 0.5, { min: 0.2, max: 3, step: 0.05, unit: 'mm' }),
+    gap: param('Marks · gap between pixels', 0.15, { min: 0, max: 0.8, step: 0.01 }),
+    sizeByLight: param('Marks · dim marks smaller', 0.4, { min: 0, max: 1, step: 0.01 }),
+    dither: param('Marks · dither', 0.5, { min: 0, max: 1, step: 0.01 }),
+    hatchAngle: param('Dashes · angle', 50, { min: -90, max: 90, step: 1, unit: '°' }),
+    hatchLen: param('Dashes · length', 1.1, { min: 0.3, max: 2.5, step: 0.05 }),
+    hatchOnGround: param('Dashes · lie on the ground (foreshorten)', false),
+    flicker: param('Wind · flicker (light dims as leaves pass)', 0.8, { min: 0, max: 1.5, step: 0.01 }),
+    flickerSpeed: param('Wind · flicker speed', 1.2, { min: 0.1, max: 4, step: 0.01 }),
+    flickerDeep: param('Wind · spots that go dark', 0.15, { min: 0, max: 1, step: 0.01 }),
+    flickerAppear: param('Wind · hidden spots that appear', 0.5, { min: 0, max: 1, step: 0.01 }),
+    windAmp: param('Wind · sway (pattern drift)', 0.004, { min: 0, max: 0.06, step: 0.001 }),
+    windSpeed: param('Wind · gust speed', 0.35, { min: 0, max: 1.5, step: 0.01 }),
+    windWave: param('Wind · gust spacing', 0.9, { min: 0.2, max: 3, step: 0.01 }),
+    windJitter: param('Wind · organic jitter', 0.6, { min: 0, max: 1.5, step: 0.01 }),
+    gust: param('Wind · gusts', 0.5, { min: 0, max: 1, step: 0.01 }),
+    rock: param('Wind · dash flutter', 0.5, { min: 0, max: 1.5, step: 0.01 }),
+  }
+  // s.time runs in the Animate track's Motion mode; for stills, plots and prints the moment freezes the wind
+  const moment = param('Wind · moment (s), the frozen frame', 0, { min: 0, max: 60, step: 0.1, unit: 's' })
+  const t = moment + s.time
+  const PEN_DEF = ['#22401a', '#44721e', '#7fa22a', '#c6d23c', '#f2f48a']
+  const n = Math.max(1, Math.min(5, Math.round(P.nColours)))
+  const pens: string[] = []
+  for (let i = 0; i < n; i++) pens.push(param(`Pens · colour ${i + 1} (${i === 0 ? 'dimmest' : i === n - 1 ? 'brightest' : 'mid'})`, PEN_DEF[5 - n + i]))
+  const penW = param('Pens · width', 0.35, { min: 0.05, max: 1.5, step: 0.05, unit: 'mm' })
+
+  // ---------------------------------------------------------------- generate
+  // the grid and the pattern are built once and reused for every Motion frame; only the light is re-evaluated
+  const geomKey = JSON.stringify([P.pitch, P.roll, P.fov, P.cellMm, P.minCellMm, P.perspGrid, P.depthSize, P.hatchAngle, P.hatchOnGround, P.scale, P.layers, P.blur, P.discs, P.sunAz, P.windDir, P.coverage, s.bounds])
+  const S = s.memo('komorebi ' + geomKey, () => buildScene(P, s.bounds, s.seed >>> 0))
+  S.P = P
+  const F = newFrame(S)
+  const lit = evalFrame(S, t, F)
+  const layers = pens.map((c, i) => s.layer(n === 1 ? 'Light' : `Light ${i + 1} (${i === 0 ? 'dimmest' : i === n - 1 ? 'brightest' : 'mid'})`, { color: c, width: penW }))
+  const o = [0, 0, 0, 0, 0, 0, 0, 0]
+  const lerp = (ax: number, ay: number, bx: number, by: number, t: number): CPt => [ax + (bx - ax) * t, ay + (by - ay) * t]
+  for (let k = 0; k < S.n; k++) {
+    const lv = F.level[k]
+    if (lv < 0) continue
+    markGeom(S, F, k, o)
+    const key = S.dN[k] // animation: near to far with the Custom key order
+    if (P.mark === 1) { layers[lv].add([[o[0], o[1]], [o[2], o[3]]], { key }); continue }
+    if (P.mark === 2) {
+      // point: a pen tap when the dot is about the pen width, otherwise a spiral that fills it
+      const cx = o[0], cy = o[1], r = o[2] - penW / 2
+      if (r <= penW * 0.25) { layers[lv].add([[cx, cy], [cx + 0.02, cy]], { key }); continue }
+      const turns = Math.max(1, r / (penW * 0.85)), steps = Math.ceil(turns * 16)
+      const sp: CPt[] = []
+      for (let q = 0; q <= steps; q++) {
+        const a = (q / 16) * Math.PI * 2, rr = r * (1 - q / steps)
+        sp.push([cx + rr * Math.cos(a), cy + rr * Math.sin(a)])
+      }
+      layers[lv].add(sp, { key })
+      continue
+    }
+    // pixel as one zigzag stroke that fills the quad at the pen width
+    const hgt = Math.hypot((o[6] + o[4] - o[0] - o[2]) / 2, (o[7] + o[5] - o[1] - o[3]) / 2)
+    const wid = Math.hypot((o[2] + o[4] - o[0] - o[6]) / 2, (o[3] + o[5] - o[1] - o[7]) / 2)
+    const insY = Math.min(0.45, penW / 2 / Math.max(hgt, 1e-6)), insX = Math.min(0.45, penW / 2 / Math.max(wid, 1e-6))
+    const rows = Math.max(1, Math.ceil((hgt - penW) / (penW * 0.9)))
+    const zz: CPt[] = []
+    for (let r = 0; r <= rows; r++) {
+      const t = insY + (1 - 2 * insY) * (rows === 0 ? 0.5 : r / rows)
+      const a = lerp(o[0], o[1], o[6], o[7], t), b = lerp(o[2], o[3], o[4], o[5], t)
+      const L = lerp(a[0], a[1], b[0], b[1], insX), R = lerp(a[0], a[1], b[0], b[1], 1 - insX)
+      if (r % 2 === 0) zz.push(L, R); else zz.push(R, L)
+    }
+    layers[lv].add(zz, { key })
+  }
+  s.log(`${S.info}; ${lit} lit marks at ${t.toFixed(2)} s`)
+  s.log(`view: tilt ${P.pitch}°, roll ${P.roll}°, lens ${P.fov}°, sun ${P.sunAz}°, wind ${P.windDir}° · seed ${s.seed >>> 0} · ${Date.now() - t0} ms`)
+  s.log('Darkness is the background: print on dark media, or plot with light pens on black paper.')
+})

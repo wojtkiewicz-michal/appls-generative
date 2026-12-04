@@ -12,6 +12,7 @@ interface RunContext {
   defs: ParamDef[];
   log: string[];
   guides: Guide[];
+  usesTime: boolean;
 }
 let ctx: RunContext | null = null;
 let assets = new Map<string, AssetPayload>();
@@ -23,8 +24,16 @@ export function setAssets(list: AssetPayload[]) {
 }
 
 export function beginRun(values: Record<string, ParamValue>): RunContext {
-  ctx = { values, defs: [], log: [], guides: [] };
+  ctx = { values, defs: [], log: [], guides: [], usesTime: false };
   return ctx;
+}
+
+// Values kept between runs of the same code in this worker (s.memo), so a Motion animation can build its
+// heavy geometry once and only redo the part that changes with time. Cleared whenever the code changes.
+const memoStore = new Map<string, unknown>();
+const MEMO_MAX = 6;
+export function clearMemo() {
+  memoStore.clear();
 }
 
 function findAsset(name: string, kind: AssetPayload["kind"]): AssetPayload {
@@ -128,11 +137,16 @@ export class Sketch {
   /** The whole sheet. */
   readonly sheet: Bounds;
   readonly seed: number;
+  /** True while the Animate track renders a Motion animation (the sketch runs once per frame). */
+  readonly motion: boolean;
+  private _time: number;
   private rand: () => number;
   private n2: (x: number, y: number) => number;
   layers = new Map<string, Layer>();
 
-  constructor(spec: SheetSpec, seed: number, private defaults: Record<string, Partial<LayerStyle>>) {
+  constructor(spec: SheetSpec, seed: number, private defaults: Record<string, Partial<LayerStyle>>, time = 0, motion = false) {
+    this._time = time;
+    this.motion = motion;
     this.w = spec.w;
     this.h = spec.h;
     this.margin = spec.margin;
@@ -141,6 +155,31 @@ export class Sketch {
     this.seed = seed;
     this.rand = mulberry32(seed);
     this.n2 = makeNoise2(mulberry32(seed ^ 0x9e3779b9));
+  }
+
+  /** Seconds into a Motion animation (Animate track › Motion). 0 for stills, plots and prints. */
+  get time(): number {
+    if (ctx) ctx.usesTime = true;
+    return this._time;
+  }
+
+  /**
+   * Compute a value once and reuse it while the code, seed, sheet and key stay the same (kept in the sketch
+   * worker between runs). Use it for heavy set-up in Motion sketches; put every parameter it depends on in the key.
+   * Do not change the returned value in ways that depend on time.
+   */
+  memo<T>(key: string, make: () => T): T {
+    const k = `${this.seed}|${this.w}x${this.h}+${this.margin}|${key}`;
+    if (memoStore.has(k)) {
+      const v = memoStore.get(k);
+      memoStore.delete(k);
+      memoStore.set(k, v); // most recent last
+      return v as T;
+    }
+    const v = make();
+    memoStore.set(k, v);
+    while (memoStore.size > MEMO_MAX) memoStore.delete(memoStore.keys().next().value as string);
+    return v;
   }
 
   /** Random number in [0,1), or in [a,b). Seeded. */

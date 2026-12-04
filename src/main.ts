@@ -7,6 +7,8 @@ import { renderPrintPanel } from "./ui/printPanel";
 import { renderAnimPanel } from "./ui/animPanel";
 import { Painter } from "./anim/painter";
 import { buildTimeline, type Timeline } from "./anim/timeline";
+import { drawMotionFrame, motionScore, motionView } from "./anim/motion";
+import type { AssetPayload } from "./assets";
 import { renderScore } from "./audio/score";
 import { getConfig, pullAll, pushProject } from "./sync";
 import { addFiles, guideBitmap, kindOf, payloadFor } from "./assets";
@@ -118,7 +120,7 @@ codeToggle.onclick = () => codePanel.classList.toggle("open");
 exportBtn.onclick = () => {
   if (!lastGood) return;
   const v = activeVar();
-  openExport({ project, result: lastGood, variant: v && !differs(project, v) ? v.name : undefined, onVersion: () => scheduleSave() });
+  openExport({ project, result: lastGood, variant: v && !differs(project, v) ? v.name : undefined, onVersion: () => scheduleSave(), frame: exportFrame });
 };
 
 // ------------------------------------------------------------------ projects gallery and studio
@@ -269,6 +271,65 @@ let src: AudioBufferSourceNode | null = null;
 let audioBuf: AudioBuffer | null = null;
 let audioKey = "";
 
+// Motion mode: a second sketch worker runs the code at s.time for each frame, so editing never waits on it
+let motionRunner: Runner | null = null;
+let exportRunner: Runner | null = null; // its own worker, so an export never competes with the preview
+let assetItems: AssetPayload[] = [];
+let mLayers: LayerData[] | null = null;
+let mView: View | null = null;
+let mBusy = false;
+let mWant = -1;
+let mShown = -1;
+let mMs = 0;
+let mError = "";
+function newMotionRunner(): Runner {
+  const r = new Runner();
+  if (assetItems.length) r.setAssets(assetItems);
+  return r;
+}
+/** Run the sketch at time t (seconds) and return its layers (preview). */
+function motionFrame(t: number): Promise<LayerData[]> {
+  motionRunner ??= newMotionRunner();
+  return runAt(motionRunner, t);
+}
+/** The same for the video export, on its own worker. */
+function exportFrame(t: number): Promise<LayerData[]> {
+  exportRunner ??= newMotionRunner();
+  return runAt(exportRunner, t);
+}
+async function runAt(rn: Runner, t: number): Promise<LayerData[]> {
+  const r = await rn.run({ code: project.code, values: project.params, seed: project.seed, sheet: project.sheet, styles: project.styles, time: t, motion: true });
+  if (!r.ok) throw new Error(r.error ?? "The sketch failed in Motion mode.");
+  return r.layers;
+}
+function requestMotionFrame(t: number) {
+  mWant = t;
+  if (mBusy) return;
+  mBusy = true;
+  const t0 = performance.now();
+  motionFrame(t)
+    .then((layers) => {
+      mLayers = layers;
+      mError = "";
+      mView ??= motionView(AW, AH, project.sheet, animSettings(), layers);
+      drawMotionFrame(animCanvas.getContext("2d")!, AW, AH, project.sheet, layers, animSettings(), project.print, mView);
+      mShown = t;
+      mMs = performance.now() - t0;
+    })
+    .catch((e: Error) => { if (e.message !== "superseded") { mError = e.message; mShown = t; } })
+    .finally(() => {
+      mBusy = false;
+      requestDraw();
+      if (mWant !== mShown && !playing) requestMotionFrame(mWant);
+    });
+}
+function resetMotion() {
+  mLayers = null;
+  mView = null;
+  mShown = -1;
+  mError = "";
+}
+
 function animSettings(): AnimSettings {
   if (!project.anim || Object.keys(DEFAULT_ANIM).some((k) => !(k in project.anim!))) project.anim = { ...DEFAULT_ANIM, ...(project.anim ?? {}) };
   return project.anim;
@@ -279,18 +340,38 @@ function prepareScore() {
   clearTimeout(scoreTimer);
   scoreTimer = window.setTimeout(async () => {
     const a = animSettings();
-    if (!tl || !a.sound || project.track !== "animate" || playing) return;
+    if ((!tl && !a.motion) || !a.sound || project.track !== "animate" || playing) return;
     const key = scoreKey(a);
     if (key === audioKey && audioBuf) return;
-    audioBuf = await renderScore({ theme: a.theme, length: tl.length, hold: tl.hold, convergence: tl.convergence, seed: a.musicSeed, pace: a.pace, coupling: a.coupling, legibility: a.legibility, strokes: tl.strokes.map((st) => ({ t: st.start, len: st.len, layer: st.layer })) });
+    audioBuf = await renderScore(composeInput(a));
     audioKey = key;
   }, 700);
 }
+function composeInput(a: AnimSettings) {
+  if (a.motion || !tl) return motionScore(a);
+  return { theme: a.theme, length: tl.length, hold: tl.hold, convergence: tl.convergence, seed: a.musicSeed, pace: a.pace, coupling: a.coupling, legibility: a.legibility, strokes: tl.strokes.map((st) => ({ t: st.start, len: st.len, layer: st.layer })) };
+}
+function animTotal(): number {
+  const a = animSettings();
+  return a.motion ? a.length : tl ? tl.length + tl.hold : 0;
+}
 function scoreKey(a: AnimSettings) {
-  return JSON.stringify([a.theme, a.pace, a.coupling, a.legibility, a.musicSeed, a.length, a.hold, a.order, a.reveal, a.overlap, a.orderSeed, a.seedPoints, a.angle, a.reverse, resultId]);
+  return JSON.stringify([a.motion, a.theme, a.pace, a.coupling, a.legibility, a.musicSeed, a.length, a.hold, a.order, a.reveal, a.overlap, a.orderSeed, a.seedPoints, a.angle, a.reverse, resultId]);
 }
 function rebuildAnim() {
   if (!lastGood) return;
+  if (animSettings().motion) {
+    // nothing to lay out: frames come from the sketch itself
+    tl = null;
+    painter = null;
+    resetMotion();
+    scrub.max = String(animSettings().length);
+    playT = Math.min(playT, animSettings().length);
+    requestMotionFrame(playT);
+    requestDraw();
+    prepareScore();
+    return;
+  }
   tl = buildTimeline(lastGood.layers, project.sheet, animSettings(), project.print);
   painter = new Painter(AW, AH, project.sheet, tl, animSettings(), lastGood.layers, project.print);
   scrub.max = String(tl.length + tl.hold);
@@ -299,6 +380,23 @@ function rebuildAnim() {
   prepareScore();
 }
 function drawAnimFrame(ctx: CanvasRenderingContext2D) {
+  if (animSettings().motion) {
+    if (!mLayers && !mBusy && !mError) rebuildAnim();
+    const k = Math.min((canvas.width * 0.94) / AW, (canvas.height * 0.94) / AH);
+    if (mLayers) ctx.drawImage(animCanvas, (canvas.width - AW * k) / 2, (canvas.height - AH * k) / 2, AW * k, AH * k);
+    const total = animTotal();
+    timeLabel.textContent = `${playT.toFixed(1)} / ${total.toFixed(1)} s`;
+    if (!playing || document.activeElement !== scrub) scrub.value = String(playT);
+    const strokes = mLayers ? mLayers.reduce((n, l) => n + l.paths.length, 0) : 0;
+    statusLine.replaceChildren(
+      h("span", { style: "color:#ECE9E3" }, "Motion"),
+      mError ? h("span", { class: "err" }, mError) : h("span", {}, mLayers ? `${strokes} strokes · frame at ${mShown.toFixed(2)} s` : "Running the sketch…"),
+      h("span", {}, lastGood?.usesTime ? `${Math.round(mMs)} ms per frame${playing && mMs > 34 ? " · preview drops frames, the export renders every one" : ""}` : "The sketch does not use s.time"),
+      h("span", { class: "spacer" }),
+      h("span", {}, "Preview 540 × 960"),
+    );
+    return;
+  }
   if (!painter) rebuildAnim();
   if (!painter || !tl) return;
   painter.draw(animCanvas.getContext("2d")!, playT);
@@ -325,10 +423,10 @@ function pause() {
   playBtn.textContent = "Play";
 }
 async function play() {
-  if (!tl) rebuildAnim();
-  if (!tl) return;
   const a = animSettings();
-  const total = tl.length + tl.hold;
+  if (!a.motion && !tl) rebuildAnim();
+  if (!a.motion && !tl) return;
+  const total = animTotal();
   if (playT >= total - 0.05) playT = 0;
   playing = true;
   playBtn.textContent = "Pause";
@@ -339,7 +437,7 @@ async function play() {
     const key = scoreKey(a);
     if (key !== audioKey || !audioBuf) {
       timeLabel.textContent = "Composing…";
-      audioBuf = await renderScore({ theme: a.theme, length: tl.length, hold: tl.hold, convergence: tl.convergence, seed: a.musicSeed, pace: a.pace, coupling: a.coupling, legibility: a.legibility, strokes: tl.strokes.map((st) => ({ t: st.start, len: st.len, layer: st.layer })) });
+      audioBuf = await renderScore(composeInput(a));
       audioKey = key;
     }
     await resumed;
@@ -352,13 +450,15 @@ async function play() {
     clockBase = audioCtx.currentTime - playT;
   } else clockBase = performance.now() / 1000 - playT;
   const loop = () => {
-    if (!playing || !tl) return;
+    if (!playing || (!tl && !a.motion)) return;
     const now = a.sound && audioCtx ? audioCtx.currentTime : performance.now() / 1000;
     playT = now - clockBase;
-    if (playT >= tl.length + tl.hold) {
-      playT = tl.length + tl.hold;
+    if (playT >= total) {
+      playT = total;
       pause();
     }
+    // Motion: ask for the frame at the current time whenever the last one is done (slow sketches drop frames)
+    if (a.motion && !mBusy) requestMotionFrame(playT);
     drawPreview();
     if (playing) requestAnimationFrame(loop);
   };
@@ -368,6 +468,7 @@ playBtn.onclick = () => (playing ? pause() : play());
 scrub.oninput = () => {
   if (playing) pause();
   playT = parseFloat(scrub.value);
+  if (animSettings().motion) requestMotionFrame(playT);
   requestDraw();
 };
 
@@ -393,7 +494,7 @@ function renderInspector() {
       if (rebuild) rebuildAnim();
       else prepareScore();
       scheduleSave();
-    });
+    }, { usesTime: lastGood?.usesTime });
     inspector.replaceChildren(animSec, paramsSec, seedSec, varsSec, assetsSec);
   }
 }
@@ -539,8 +640,10 @@ async function run() {
   if (r.ok) {
     const names = JSON.stringify(r.layers.map((l) => l.name));
     const namesChanged = names !== JSON.stringify(lastGood?.layers.map((l) => l.name) ?? []);
+    const timeChanged = !!r.usesTime !== !!lastGood?.usesTime;
     lastGood = r;
     resultId++;
+    if (timeChanged && project.track === "animate") renderInspector();
     plotMemo = null;
     if (project.track === "animate") rebuildAnim();
     else painter = null;
@@ -901,6 +1004,7 @@ async function loadProject(p: Project, keepView = false) {
   renderPlotSettings();
   painter = null;
   tl = null;
+  resetMotion();
   playT = 0;
   for (const [k, b] of Object.entries(trackBtns)) b.classList.toggle("on", k === (p.track ?? "plot"));
   transport.style.display = p.track === "animate" ? "" : "none";
@@ -958,6 +1062,9 @@ async function loadAssets() {
     }
   }
   runner.setAssets(items);
+  assetItems = items;
+  motionRunner?.setAssets(items);
+  exportRunner?.setAssets(items);
   if (assetRecs.length) statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
 }
 

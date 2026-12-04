@@ -33,6 +33,14 @@ export class Runner {
     if (this.assets?.length) this.worker.postMessage({ type: "assets", items: this.assets });
   }
 
+  /** Stop the worker for good (used by the separate Motion runner when it is no longer needed). */
+  dispose() {
+    window.clearTimeout(this.timer);
+    this.worker.terminate();
+    for (const cb of this.pending.values()) cb({ ok: false, error: "superseded", log: [], params: [], layers: [], sheet: { w: 0, h: 0, margin: 0, paper: "#ffffff" }, ms: 0 });
+    this.pending.clear();
+  }
+
   run(req: Omit<RunRequest, "id">): Promise<SketchResult> {
     const id = ++this.seq;
     // only the latest run matters: drop older callbacks

@@ -44,6 +44,7 @@ export interface SketchResult {
   sheet: SheetSpec;
   ms: number;
   guides?: Guide[]; // where images were placed, for the faint guide under the drawing
+  usesTime?: boolean; // the sketch read s.time (it can move in Motion mode)
 }
 
 export interface Guide {
@@ -117,6 +118,7 @@ export interface AnimSettings {
   musicSeed: number;
   sound: boolean;
   brushes: boolean; // render with print-track brushes
+  motion: boolean; // Motion mode: the sketch is re-run for every frame with s.time, instead of revealing strokes
 }
 
 export interface ColourMode {
@@ -178,5 +180,5 @@ export const FORMATS: Record<string, [number, number]> = {
 export const DEFAULT_ANIM: AnimSettings = {
   order: "multiseed", angle: 90, seedPoints: 5, orderSeed: 731, reverse: false, reveal: "draw",
   length: 28, overlap: 0.65, hold: 2, framing: "fit", theme: "slow-bloom", pace: 0.35, coupling: 0.35,
-  legibility: 0.25, musicSeed: 5520, sound: true, brushes: false,
+  legibility: 0.25, musicSeed: 5520, sound: true, brushes: false, motion: false,
 };
