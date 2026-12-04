@@ -21,9 +21,10 @@ import { sketch, param } from 'appls'
 // plus optional branch shadows cutting through. The field is sampled on a perspective grid laid on the ground, so
 // pixels and dashes shrink and foreshorten with depth. Brightness is quantised into 1 to 5 colours: soft layers pass
 // through the dim colours (blurred edges), sharp layers jump straight to the bright ones (crisp edges).
-// Wind: leaves passing over the light. Every spot flickers on its own jittered clock: most dim a little, a few go
-// dark, and some hidden gaps open for a moment. A gust wave with organic jitter travels along the wind direction and
-// decides where the flutter is strongest. The pattern itself only sways a little (water-like sway is kept low).
+// Wind: leaves passing over the light, in layers. Each patch region and each sun gap has its own timeline at its own
+// rates: a slow episode when a leaf rests over it (a share of patches disappear completely for seconds, most only dim),
+// a medium and a fast flutter, and single leaves shimmering on top. Hidden gaps open for a while on their own clocks.
+// A gust wave with organic jitter sets where the flutter is strongest. The pattern itself barely sways.
 
 type CPt = [number, number]
 interface CBounds { x: number; y: number; w: number; h: number }
@@ -47,7 +48,7 @@ interface DParams {
   sizeByLight: number // 0..1 dim marks are smaller
   dither: number // 0..1
   windDir: number; windAmp: number; windSpeed: number; windWave: number; windJitter: number; gust: number; rock: number
-  flicker: number; flickerSpeed: number; flickerDeep: number; flickerAppear: number // leaves passing over the light
+  flicker: number; flickerSpeed: number; flickerDeep: number; flickerHold: number; flickerAppear: number // leaves passing over the light
 }
 
 interface Scene {
@@ -66,6 +67,7 @@ interface Scene {
   noise: (x: number, y: number) => number
   L: { scale: number; soft: number; weight: number; wind: number; lag: number; ox: number; oy: number; kind: number }[]
   discCache: Map<number, number[] | null>
+  clocks: Map<number, number[]> // per patch / per sun disc flicker state for the current frame
   sunC: number; sunS: number; windC: number; windS: number
   brScale: number; brC: number; brS: number; brOx: number
 }
@@ -221,7 +223,7 @@ function buildScene(P: DParams, B: CBounds, seed: number): Scene {
     cx: new Float32Array(n), cy: new Float32Array(n), hat: new Float32Array(n * 4),
     dN: Float32Array.from(dnA), wMm: Float32Array.from(wA), hMm: new Float32Array(n), hash: new Float32Array(n),
     info: `${n} cells, ${P.perspGrid ? 'perspective grid, ' + cell.toFixed(2) + ' mm at the front' : 'flat grid, ' + cell.toFixed(2) + ' mm'}${cell > P.cellMm + 1e-6 ? ' (enlarged to stay under the cell limit)' : ''}, pitch ${pitch.toFixed(0)}°`,
-    noise: makeNoise(seed), L: [], discCache: new Map(),
+    noise: makeNoise(seed), L: [], discCache: new Map(), clocks: new Map(),
     sunC: Math.cos(P.sunAz * D2R), sunS: Math.sin(P.sunAz * D2R),
     windC: Math.cos(P.windDir * D2R), windS: Math.sin(P.windDir * D2R),
     brScale: 0, brC: 1, brS: 0, brOx: 0,
@@ -281,6 +283,43 @@ function vnoise3(x: number, y: number, z: number): number {
   return (y0 + (y1 - y0) * w) * 2 - 1
 }
 
+/** 1D value noise in about [-1, 1] along time, one independent track per id. */
+function n1(x: number, id: number): number {
+  const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f)
+  const a = hash2(i, id, 811), b = hash2(i + 1, id, 811)
+  return (a + (b - a) * u) * 2 - 1
+}
+
+/**
+ * The flicker of one patch or one sun gap: its own timeline, made of three layers at its own random rates.
+ *   e: a slow episode (0..1) when a leaf rests over the gap for seconds; d: how deep that episode goes
+ *      (a share of patches disappear completely, most only dim, a few stay steady)
+ *   f: flutter (0..1), a medium and a fast rate mixed
+ * Cached per frame: every cell of the patch reads the same clock.
+ */
+function clock(S: Scene, layer: number, i: number, j: number, t: number, rate: number): number[] {
+  const key = (i * 73856093) ^ (j * 19349663) ^ (layer * 83492791)
+  let c = S.clocks.get(key)
+  if (c) return c
+  const P = S.P, id = key | 0
+  const h1 = hash2(i, j, layer * 1000 + 1), h2 = hash2(i, j, layer * 1000 + 2), h3 = hash2(i, j, layer * 1000 + 3)
+  const h4 = hash2(i, j, layer * 1000 + 4), h5 = hash2(i, j, layer * 1000 + 5), h6 = hash2(i, j, layer * 1000 + 6)
+  const sp = P.flickerSpeed * rate
+  // episode length: about 2 to 12 s between changes at the default hold, each patch at its own rate
+  const fS = (0.05 + 0.2 * h1) * (1.7 - 1.3 * P.flickerHold) * sp
+  const fM = (0.35 + 0.9 * h2) * sp
+  const fF = (1.4 + 2.6 * h3) * sp
+  const full = h4 < 0.6 * P.flickerDeep // disappears completely
+  const steady = !full && h4 > 0.88
+  const d = full ? 1 : steady ? 0.12 : 0.28 + 0.35 * h5
+  const thr = full ? 0.2 - 0.25 * P.flickerDeep : -0.05
+  const e = smooth(thr, thr + 0.22, n1(t * fS + h6 * 50, id))
+  const f = 0.5 + 0.5 * (0.65 * n1(t * fM + h5 * 70, id + 1) + 0.35 * n1(t * fF + h2 * 90, id + 2))
+  c = [e, d, f]
+  S.clocks.set(key, c)
+  return c
+}
+
 /** Light at every cell at time t (seconds). */
 function evalFrame(S: Scene, t: number, F: Frame): number {
   const P = S.P, nz = S.noise
@@ -291,8 +330,7 @@ function evalFrame(S: Scene, t: number, F: Frame): number {
   // leaf-sized flicker cells on the ground, and the flicker clock
   const leaf = Math.max(0.01, P.scale * 0.45)
   const ft = P.flickerSpeed * t
-  // rare deep flickers: the share of spots that can go fully dark
-  const deepThr = 0.92 - 0.6 * P.flickerDeep
+  S.clocks.clear()
   let lit = 0
   for (let k = 0; k < S.n; k++) {
     const X = S.gx[k], Z = S.gz[k]
@@ -307,15 +345,12 @@ function evalFrame(S: Scene, t: number, F: Frame): number {
     // per-place flicker signals, each on its own jittered clock (time is the third noise axis: no drift)
     const lu = X / leaf, lv = Z / leaf
     const tj = ft * (0.75 + 0.5 * (0.5 + 0.5 * nz(lu * 0.21 + 70, lv * 0.21 - 70))) // local speed varies
+    // finest layer: single leaves shimmering in place
     const oMild = vnoise3(lu, lv, tj)
-    const oDeep = vnoise3(lu * 0.7 + 50.3, lv * 0.7 - 11.9, tj * 0.8 + 17)
-    const oAppear = vnoise3(lu * 0.8 - 23.1, lv * 0.8 + 41.7, tj * 0.9 + 33)
-    // most light dims a little, a few spots go dark
-    const mild = P.flicker * 0.34 * (0.5 + 0.5 * oMild) * env
-    const deep = P.flickerDeep > 0 ? 0.95 * smooth(deepThr, deepThr + 0.12, oDeep) * Math.min(1, env) : 0
-    const gain = Math.max(0, 1 - mild - deep)
-    // light just below the edge of a patch can break through for a moment
-    const appear = P.flickerAppear * 0.3 * smooth(0.35, 0.75, oAppear) * Math.min(1, env)
+    const oAppear = vnoise3(lu * 0.8 - 23.1, lv * 0.8 + 41.7, tj * 0.6 + 33)
+    const shimmer = P.flicker * 0.16 * (0.5 + 0.5 * oMild) * env
+    // light just below the edge of a patch can break through for a while
+    const appear = P.flickerAppear * 0.35 * smooth(0.25, 0.7, oAppear)
     // ---- canopy layers
     let dark = 1
     for (let li = 0; li < S.L.length; li++) {
@@ -331,7 +366,18 @@ function evalFrame(S: Scene, t: number, F: Frame): number {
       let val: number
       if (L.kind === 0) {
         const f = (nz(u + L.ox, v + L.oy) + 0.5 * nz(2.03 * u - L.oy, 2.03 * v + L.ox)) / 1.5 + appear * L.soft * 2
-        val = smooth(thBase - L.soft, thBase + L.soft, f) * gain
+        // each patch region has its own clock (blended smoothly between neighbours); the high canopy runs slower
+        const la = ((X * S.sunC + Z * S.sunS) / (P.elong * L.scale)) * 1.1 + li * 31.7
+        const lb = ((-X * S.sunS + Z * S.sunC) / L.scale) * 1.1 - li * 17.3
+        const ia = Math.floor(la), ib = Math.floor(lb)
+        const wa = smooth(0, 1, la - ia), wb = smooth(0, 1, lb - ib)
+        const rate = li === 0 ? 0.7 : 1
+        const c00 = clock(S, li, ia, ib, t, rate), c10 = clock(S, li, ia + 1, ib, t, rate)
+        const c01 = clock(S, li, ia, ib + 1, t, rate), c11 = clock(S, li, ia + 1, ib + 1, t, rate)
+        const mix = (q: number) => (c00[q] * (1 - wa) + c10[q] * wa) * (1 - wb) + (c01[q] * (1 - wa) + c11[q] * wa) * wb
+        const ed = (c00[0] * c00[1] * (1 - wa) + c10[0] * c10[1] * wa) * (1 - wb) + (c01[0] * c01[1] * (1 - wa) + c11[0] * c11[1] * wa) * wb
+        const dim = Math.min(1, ed + P.flicker * 0.32 * mix(2) * env + shimmer)
+        val = smooth(thBase - L.soft, thBase + L.soft, f) * (1 - dim)
       } else {
         u += L.ox; v += L.oy
         const ci = Math.floor(u), cj = Math.floor(v)
@@ -354,13 +400,15 @@ function evalFrame(S: Scene, t: number, F: Frame): number {
           if (!d) continue
           const dd = Math.hypot(u - d[0], v - d[1]) / d[2]
           if (dd > 1 + d[5] + L.soft * 0.3) continue
-          // each gap flickers on its own jittered clock as leaves pass over it
-          const o = vnoise3(d[0] * 0.37, d[1] * 0.37, ft * (0.7 + 0.6 * d[4]) + d[3])
+          // each gap has its own timeline as leaves pass over it: flutter, and now and then a longer eclipse
+          const c = clock(S, 9, ci + di, cj + dj, t, 1.3)
           let g: number
-          if (d[7]) {
-            const strong = d[6] < 0.5 * P.flickerDeep ? 0.95 * smooth(0.05, 0.6, o) : 0
-            g = Math.max(0, 1 - P.flicker * 0.32 * (0.5 + 0.5 * o) * env - strong * Math.min(1, env))
-          } else g = P.flickerAppear * smooth(0.3, 0.75, o) * Math.min(1, env)
+          if (d[7]) g = Math.max(0, 1 - c[0] * c[1] - P.flicker * 0.36 * c[2] * env - shimmer)
+          else {
+            // hidden gaps open for a while, on their own slow clock
+            const ca = clock(S, 10, ci + di, cj + dj, t, 0.8)
+            g = P.flickerAppear * smooth(0.25, 0.8, ca[0] * (0.6 + 0.4 * ca[2]))
+          }
           const lvl = g * d[4] * smooth(1 + d[5] + L.soft * 0.3, 1 - d[5], dd)
           if (lvl > val) val = lvl
         }
@@ -448,10 +496,11 @@ export default sketch((s) => {
     hatchAngle: param('Dashes · angle', 50, { min: -90, max: 90, step: 1, unit: '°' }),
     hatchLen: param('Dashes · length', 1.1, { min: 0.3, max: 2.5, step: 0.05 }),
     hatchOnGround: param('Dashes · lie on the ground (foreshorten)', false),
-    flicker: param('Wind · flicker (light dims as leaves pass)', 0.8, { min: 0, max: 1.5, step: 0.01 }),
-    flickerSpeed: param('Wind · flicker speed', 1.2, { min: 0.1, max: 4, step: 0.01 }),
-    flickerDeep: param('Wind · spots that go dark', 0.15, { min: 0, max: 1, step: 0.01 }),
-    flickerAppear: param('Wind · hidden spots that appear', 0.5, { min: 0, max: 1, step: 0.01 }),
+    flicker: param('Wind · flicker (light dims as leaves pass)', 1, { min: 0, max: 1.5, step: 0.01 }),
+    flickerSpeed: param('Wind · flicker speed', 1, { min: 0.1, max: 4, step: 0.01 }),
+    flickerDeep: param('Wind · patches that disappear', 0.35, { min: 0, max: 1, step: 0.01 }),
+    flickerHold: param('Wind · how long they stay away', 0.5, { min: 0, max: 1, step: 0.01 }),
+    flickerAppear: param('Wind · hidden spots that appear', 0.6, { min: 0, max: 1, step: 0.01 }),
     windAmp: param('Wind · sway (pattern drift)', 0.004, { min: 0, max: 0.06, step: 0.001 }),
     windSpeed: param('Wind · gust speed', 0.35, { min: 0, max: 1.5, step: 0.01 }),
     windWave: param('Wind · gust spacing', 0.9, { min: 0.2, max: 3, step: 0.01 }),
