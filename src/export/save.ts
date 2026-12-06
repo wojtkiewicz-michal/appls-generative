@@ -57,6 +57,9 @@ export async function chooseFolder(): Promise<string | null> {
   }
 }
 
+/** The chosen folder (PC), after loadFolder or chooseFolder. */
+export const rootDir = (): FileSystemDirectoryHandle | undefined => root;
+
 export async function forgetFolder() {
   root = undefined;
   await hset(null);

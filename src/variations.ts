@@ -69,7 +69,4 @@ export function renameProject(p: Project, name: string): void {
   if (!n || n === p.name) return;
   p.name = n;
   p.updated = Date.now();
-  if (p.sync?.path) {
-    p.sync = { ...p.sync, renameFrom: p.sync.renameFrom ?? p.sync.path, path: undefined, dirty: true };
-  } else if (p.sync) p.sync.dirty = true;
 }

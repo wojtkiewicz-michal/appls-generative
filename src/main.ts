@@ -10,13 +10,14 @@ import { buildTimeline, type Timeline } from "./anim/timeline";
 import { drawMotionFrame, motionScore, motionView } from "./anim/motion";
 import type { AssetPayload } from "./assets";
 import { renderScore } from "./audio/score";
-import { flushDeletes, getConfig, pullAll, pushProject, queueDelete, SyncConflict } from "./sync";
+import { getConfig, pendingCount, queueDelete, syncAll, type SyncReport } from "./sync";
+import { saveAllToDisk } from "./export/backup";
 import { addFiles, guideBitmap, kindOf, payloadFor } from "./assets";
 import { assetStore } from "./store";
 import type { AssetRec } from "./model";
 import { Runner } from "./runtime/runner";
 import { store, requestPersistence } from "./store";
-import { newProject } from "./project";
+import { cleanName, ensureTag, newProject, tagOf } from "./project";
 import { drawSheet, type Bbox, type View } from "./render/draw";
 import { DEFAULT_PLOT, estimatePlot, fmtDuration, type PlotSettings } from "./plot";
 import { openExport } from "./ui/exportSheet";
@@ -44,8 +45,12 @@ const modeBtns = {
 const modeSeg = h("div", { class: "seg", role: "group", "aria-label": "View" }, [modeBtns.gallery, modeBtns.studio]);
 const nameInput = h("input", { class: "pname", "aria-label": "Project name", spellcheck: "false", autocomplete: "off" }) as HTMLInputElement;
 const varLabel = h("span", { class: "varlabel muted" }, "");
+const tagLabel = h("span", { class: "ptag mono muted", title: "Created" }, "");
 const newBtn = h("button", { class: "btn primary" }, "New project");
-const syncBtn = h("button", { class: "btn" }, "GitHub sync");
+const syncCount = h("span", { class: "badge" }, "");
+const syncBtn = h("button", { class: "btn", title: "Sync with GitHub" }, ["Sync", syncCount]);
+const diskBtn = h("button", { class: "btn", title: "Save every project's code, settings, variations and assets to a folder" }, "Save all to disk");
+const toast = h("div", { class: "toast", role: "status", "aria-live": "polite" });
 const codeToggle = h("button", { class: "btn small codeToggle" }, "Code");
 const statusEl = h("span", { class: "muted hide-sm statusmsg", style: "font-size:12px" }, "");
 const exportBtn = h("button", { class: "btn primary" }, "Export");
@@ -55,12 +60,13 @@ const trackBtns: Record<Track, HTMLElement> = {
   animate: h("button", { onclick: () => setTrack("animate") }, "Animate"),
 };
 const track = h("div", { class: "seg", role: "group", "aria-label": "Output track" }, Object.values(trackBtns));
-const studioOnly = [nameInput, varLabel, codeToggle, track, exportBtn];
-const galleryOnly = [syncBtn, newBtn];
+const studioOnly = [tagLabel, nameInput, varLabel, codeToggle, track, exportBtn];
+const galleryOnly = [diskBtn, newBtn];
 const header = h("header", { class: "top" }, [
   h("span", { class: "brand" }, "APPLS"),
   h("span", { class: "divider" }),
   modeSeg,
+  tagLabel,
   nameInput,
   varLabel,
   codeToggle,
@@ -69,6 +75,7 @@ const header = h("header", { class: "top" }, [
   h("span", { class: "spacer" }),
   statusEl,
   exportBtn,
+  diskBtn,
   syncBtn,
   newBtn,
 ]);
@@ -114,7 +121,7 @@ const inspector = h("aside", { class: "inspector", "aria-label": "Inspector" }, 
 
 const workEl = h("main", { class: "work" }, [codePanel, stage, inspector]);
 const galleryEl = h("main", { class: "gallery", "aria-label": "Projects" });
-app.append(header, workEl, galleryEl);
+app.append(header, workEl, galleryEl, toast);
 
 codeToggle.onclick = () => codePanel.classList.toggle("open");
 exportBtn.onclick = () => {
@@ -149,20 +156,37 @@ async function showGallery() {
       setMode("studio");
     },
     remove: async (p) => {
-      const folders = [p.sync?.path, p.sync?.renameFrom].filter((f): f is string => !!f);
-      if (folders.length && getConfig()) queueDelete(folders);
+      if (p.sync?.path) queueDelete([p.sync.path]);
       await store.remove(p.id);
       for (const a of await assetStore.list(p.id)) await assetStore.remove(a.key);
-      if (folders.length) autoSync(true);
+      refreshPending(0);
     },
+    settings: () => openSyncSettings(),
     changed: (p) => {
-      if (p && p.id === project.id) { project.name = p.name; project.sync = p.sync; nameInput.value = p.name; sizeName(); }
-      if (p?.sync?.dirty) schedulePushAll();
+      if (p && p.id === project.id) { project.name = p.name; nameInput.value = p.name; sizeName(); }
+      refreshPending(0);
     },
   });
 }
 newBtn.onclick = () => openNewProject({ create: async (p) => { await store.put(p); await loadProject(p); setMode("studio"); } });
-syncBtn.onclick = () => openSync({ sync: syncNow, done: () => { if (mode === "gallery") showGallery(); } });
+function openSyncSettings() {
+  openSync({ sync: syncNow, done: () => { refreshPending(0); if (mode === "gallery") showGallery(); } });
+}
+syncBtn.onclick = () => (getConfig() ? syncClick() : openSyncSettings());
+diskBtn.onclick = async () => {
+  if (savePending) await saveNow();
+  diskBtn.setAttribute("disabled", "");
+  try { flash(await saveAllToDisk()); }
+  catch (e) { flash(`Could not save: ${(e as Error).message}`); }
+  finally { diskBtn.removeAttribute("disabled"); }
+};
+let toastTimer = 0;
+function flash(msg: string, ms = 7000) {
+  toast.textContent = msg;
+  toast.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => toast.classList.remove("on"), ms);
+}
 
 function sizeName() { nameInput.style.width = `${Math.min(28, Math.max(6, nameInput.value.length + 1))}ch`; }
 nameInput.oninput = sizeName;
@@ -171,8 +195,8 @@ nameInput.onkeydown = (e: KeyboardEvent) => {
   if (e.key === "Escape") { nameInput.value = project.name; nameInput.blur(); }
 };
 nameInput.onchange = () => {
-  if (!nameInput.value.trim()) { nameInput.value = project.name; sizeName(); return; }
-  renameProject(project, nameInput.value);
+  if (!cleanName(nameInput.value)) { nameInput.value = project.name; sizeName(); return; }
+  renameProject(project, cleanName(nameInput.value));
   nameInput.value = project.name;
   sizeName();
   scheduleSave();
@@ -917,105 +941,86 @@ async function saveNow() {
   savePending = false;
   project.updated = Date.now();
   project.thumb = makeThumb();
-  if (getConfig()) project.sync = { ...(project.sync ?? {}), dirty: true };
   await store.put(project);
-  statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
-  schedulePush();
+  statusEl.textContent = "Saved";
+  refreshPending();
 }
 
-let pushTimer = 0;
-/** After an edit: sync a few seconds after typing stops. */
-function schedulePush() {
-  if (!getConfig()) return;
-  clearTimeout(pushTimer);
-  if (!navigator.onLine) { statusEl.textContent = "Saved · will sync when online"; return; }
-  pushTimer = window.setTimeout(() => autoSync(), 6000);
+// ------------------------------------------------------------------ sync with GitHub (only when asked)
+let syncing = false;
+let lastSyncAt = Number(localStorage.getItem("appls.lastSync") || 0);
+const fmtWhen = (t: number) => {
+  const d = new Date(t), now = new Date();
+  const hm = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === now.toDateString() ? hm : `${d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })} ${hm}`;
+};
+let pendingTimer = 0;
+/** Count of projects with changes not on GitHub yet, shown on the Sync button. */
+function refreshPending(delay = 1000) {
+  clearTimeout(pendingTimer);
+  pendingTimer = window.setTimeout(async () => {
+    if (!getConfig()) { syncCount.textContent = ""; syncBtn.title = "Set up GitHub sync"; return; }
+    const n = await pendingCount();
+    syncCount.textContent = n ? String(n) : "";
+    syncBtn.title = `${n ? `${n} project${n > 1 ? "s" : ""} with changes to send` : "Everything sent"} · ${lastSyncAt ? `last synced ${fmtWhen(lastSyncAt)}` : "not synced yet"}`;
+  }, delay);
 }
-let pushAllTimer = 0;
-function schedulePushAll() {
-  const cfg = getConfig();
-  if (!cfg) return;
-  clearTimeout(pushAllTimer);
-  pushAllTimer = window.setTimeout(() => pushDirty().catch((e) => console.warn(e)), 3000);
+function describe(r: SyncReport): string {
+  const parts = [
+    r.sent && `sent ${r.sent}`,
+    r.received && `updated ${r.received}`,
+    r.added && `${r.added} new`,
+    r.removed && `${r.removed} removed`,
+    r.deletedRemote && `${r.deletedRemote} deleted on GitHub`,
+    ...Object.entries(r.newVariations).map(([n, k]) => `${n}: ${k} new variation${k > 1 ? "s" : ""}`),
+  ].filter(Boolean);
+  let m = `Synced ${fmtWhen(lastSyncAt)}${parts.length ? " · " + parts.join(" · ") : " · nothing new"}`;
+  if (r.kept.length) m += `. Changed on both devices, both kept: ${r.kept.join("; ")}`;
+  return m;
 }
-/** Push every project with unsynced changes (e.g. renamed in the gallery). */
-async function pushDirty() {
-  const cfg = getConfig();
-  if (!cfg || !navigator.onLine) return;
-  for (const p of await store.list()) {
-    // anything changed, renamed, or never uploaded (incl. copies kept after a clash)
-    if (p.id === project.id || !(p.sync?.dirty || p.sync?.renameFrom || !p.sync?.path)) continue;
-    await pushProject(cfg, p);
-    await store.put(p);
-  }
-}
-
-// Every sync pulls first, then pushes: a change made on the other device is never overwritten.
-// If both devices changed the same project, both versions are kept (the remote one as a copy).
-let syncing: Promise<string> | null = null;
-let lastSyncAt = 0;
-export function syncNow(): Promise<string> {
-  if (!syncing) syncing = doSync().finally(() => (syncing = null));
-  return syncing;
-}
-async function doSync(): Promise<string> {
+export async function syncNow(): Promise<string> {
   const cfg = getConfig();
   if (!cfg) return "GitHub sync is not set up";
-  if (!navigator.onLine) return "Offline · will sync when online";
-  if (savePending) await saveNow();
-  clearTimeout(pushTimer);
-  const gone = await flushDeletes(cfg);
-  const r = await pullAll(cfg);
-  let fresh = await store.get(project.id);
-  if (!fresh) {
-    // the open project was deleted on another device: open the most recent remaining one
-    const rest = (await store.list()).sort((a, b) => b.updated - a.updated);
-    if (rest[0]) { await loadProject(rest[0]); fresh = rest[0]; }
-  }
-  const remoteChangedOpen = !!fresh && (fresh.sync?.codeSha !== project.sync?.codeSha || fresh.sync?.jsonSha !== project.sync?.jsonSha);
-  if (remoteChangedOpen && !savePending && !project.sync?.dirty) await loadProject(fresh!, true);
-  await adoptRemoteShas();
-  for (let attempt = 0; ; attempt++) {
-    try {
-      if (project.sync?.dirty || !project.sync?.path) {
-        await pushProject(cfg, project);
-        await store.put(project);
-      }
-      await pushDirty();
-      break;
-    } catch (e) {
-      // the other device pushed in the same moment: pull again (keeps its version as a copy), then push
-      if (!(e instanceof SyncConflict) || attempt > 1) throw e;
-      const r2 = await pullAll(cfg);
-      r.added += r2.added; r.updated += r2.updated; r.conflicts += r2.conflicts; r.removed += r2.removed;
-      await adoptRemoteShas();
-    }
-  }
-  lastSyncAt = Date.now();
-  if (mode === "gallery" && (r.added || r.updated || r.conflicts || r.removed || gone)) showGallery();
-  const t = new Date(lastSyncAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  const parts = [r.added && `${r.added} new`, r.updated && `${r.updated} updated`, r.removed && `${r.removed} removed`, r.conflicts && `${r.conflicts} kept as copies`].filter(Boolean);
-  const extra = parts.length ? ` · ${parts.join(", ")}` : "";
-  return `Synced ${t}${extra}`;
-}
-/** After a clash the open project's record was updated in storage; keep the in-memory copy in step. */
-async function adoptRemoteShas() {
-  const f = await store.get(project.id);
-  if (f?.sync && project.sync?.dirty) project.sync = { ...project.sync, jsonSha: f.sync.jsonSha, codeSha: f.sync.codeSha };
-}
-/** Background sync: quiet unless something goes wrong. Skipped while playing or a sheet (export, new project) is open. */
-async function autoSync(force = false) {
-  if (!getConfig() || !navigator.onLine) return;
-  if (!force && (playing || document.querySelector(".sheet"))) { schedulePush(); return; }
+  if (!navigator.onLine) return "Offline: connect to sync";
+  if (syncing) return "Already syncing";
+  syncing = true;
+  syncBtn.setAttribute("disabled", "");
+  statusEl.textContent = "Syncing…";
   try {
-    statusEl.textContent = "Syncing…";
-    statusEl.textContent = `Saved · ${await syncNow()}`;
-    statusEl.title = "";
+    if (playing) pause();
+    if (savePending) await saveNow();
+    const r = await syncAll(cfg);
+    lastSyncAt = Date.now();
+    localStorage.setItem("appls.lastSync", String(lastSyncAt));
+    const fresh = await store.get(project.id);
+    if (!fresh) {
+      // the open project was deleted on the other device
+      const rest = (await store.list()).sort((a, b) => b.updated - a.updated);
+      await loadProject(rest[0] ?? (await starter()));
+    } else if (r.changedIds.includes(project.id)) await loadProject(fresh, true);
+    else project.sync = fresh.sync;
+    if (mode === "gallery") await showGallery();
+    statusEl.textContent = `Synced ${fmtWhen(lastSyncAt)}`;
+    return describe(r);
   } catch (e) {
-    statusEl.textContent = "Saved · sync failed";
-    statusEl.title = String((e as Error)?.message ?? e);
-    console.warn(e);
+    statusEl.textContent = "Sync failed";
+    throw e;
+  } finally {
+    syncing = false;
+    syncBtn.removeAttribute("disabled");
+    refreshPending(0);
   }
+}
+async function syncClick() {
+  try { flash(await syncNow(), 9000); }
+  catch (e) { flash(`Sync failed: ${(e as Error).message}`, 12000); console.warn(e); }
+}
+async function starter(): Promise<Project> {
+  const [w, hh] = FORMATS.A1;
+  const p = newProject("Flow Fields 01", { w, h: hh, margin: 40, paper: "#F2EEE6" }, "A1", "Flow field");
+  p.seed = 1184;
+  await store.put(p);
+  return p;
 }
 
 function makeThumb(): string | undefined {
@@ -1030,13 +1035,16 @@ function makeThumb(): string | undefined {
 }
 
 async function loadProject(p: Project, keepView = false) {
-  if (migratePresets(p)) await store.put(p);
+  const migrated = migratePresets(p);
+  const tagged = ensureTag(p);
+  if (migrated || tagged) await store.put(p);
   project = p;
   localStorage.setItem("appls.current", p.id);
   lastGood = null;
   result = null;
   paramSig = "";
   nameInput.value = p.name;
+  tagLabel.textContent = tagOf(p);
   sizeName();
   const fmt = p.format && p.format !== "Custom" ? `${p.format} · ` : "";
   sheetLabel.textContent = `${fmt}${p.sheet.w} × ${p.sheet.h} mm · margin ${p.sheet.margin} mm`;
@@ -1205,29 +1213,16 @@ window.addEventListener("drop", (e) => {
 // ------------------------------------------------------------------ boot
 (async () => {
   requestPersistence();
-  let all = await store.list();
-  // a new device with sync set up: fetch the projects first instead of creating a starter project
+  let all = (await store.list()).sort((a, b) => b.updated - a.updated);
+  // a new device with sync set up: fetch the projects instead of creating a starter project
   const cfg0 = getConfig();
   if (!all.length && cfg0 && navigator.onLine) {
-    try { await pullAll(cfg0); all = (await store.list()).sort((a, b) => b.updated - a.updated); } catch (e) { console.warn(e); }
+    try { await syncAll(cfg0); lastSyncAt = Date.now(); localStorage.setItem("appls.lastSync", String(lastSyncAt)); all = (await store.list()).sort((a, b) => b.updated - a.updated); } catch (e) { console.warn(e); }
   }
-  let p = all.find((q) => q.id === localStorage.getItem("appls.current")) ?? all[0];
-  if (!p) {
-    const [w, hh] = FORMATS.A1;
-    p = newProject("Flow Fields 01", { w, h: hh, margin: 40, paper: "#F2EEE6" }, "A1", "Flow field");
-    p.seed = 1184;
-    await store.put(p);
-  }
+  const p = all.find((q) => q.id === localStorage.getItem("appls.current")) ?? all[0] ?? (await starter());
   await loadProject(p);
   setMode(mode);
-  autoSync(true);
-  // keep devices aligned: on return to the app, on reconnect, and every 90 s while open
-  window.addEventListener("online", () => autoSync());
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") { if (Date.now() - lastSyncAt > 15000) autoSync(); }
-    else if (getConfig() && navigator.onLine && (savePending || project.sync?.dirty)) syncNow().catch((e) => console.warn(e)); // push before iPad suspends the app
-  });
-  window.setInterval(() => { if (document.visibilityState === "visible" && Date.now() - lastSyncAt > 80000) autoSync(); }, 90000);
+  refreshPending(0);
   window.addEventListener("offline", () => (statusEl.textContent = "Saved · offline"));
   if ("serviceWorker" in navigator && import.meta.env.PROD) navigator.serviceWorker.register("./sw.js").catch(() => {});
 })();

@@ -9,6 +9,7 @@ import { optimise } from "../plotopt";
 import { buildTimeline } from "../anim/timeline";
 import { renderScore } from "../audio/score";
 import { motionScore } from "../anim/motion";
+import { projectFolder } from "../project";
 import type { LayerData } from "../model";
 import { wavBytes } from "../export/wav";
 import { chips, clear, h, overlay } from "./dom";
@@ -130,7 +131,7 @@ export function openExport(o: { project: Project; result: SketchResult; variant?
     const v = "v" + String(p.exportVersion).padStart(3, "0");
     const date = new Date().toISOString().slice(0, 10);
     const s = slug(p.name);
-    const folder = `${new Date(p.created).toISOString().slice(0, 7)}_${s}`;
+    const folder = projectFolder(p); // same folder as the code backup and GitHub
     const dirs = (kind: string) => ["projects", folder, "exports", kind];
     const base = o.variant ? `${date}_${s}_${slug(o.variant)}` : `${date}_${s}`;
     ctrl = new AbortController();

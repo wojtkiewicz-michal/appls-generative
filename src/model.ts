@@ -73,7 +73,8 @@ export type AssetKind = "image" | "svg" | "data";
 
 export interface Project {
   id: string;
-  name: string;
+  name: string; // without the date
+  tag?: string; // yymmdd shown before the name, from the creation date
   created: number;
   updated: number;
   code: string;
@@ -135,14 +136,19 @@ export interface PrintSettings {
 }
 
 export interface SyncState {
-  path?: string; // folder in appls-projects
+  repo?: string; // owner/name this project was synced with
+  path?: string; // folder in the repo
+  // what GitHub held after the last sync (git blob ids), used to tell which side changed what
+  main?: string; // project.json
+  code?: string; // sketch.ts
+  vars?: Record<string, string>; // variation id -> variations/<id>.json
+  assets?: Record<string, string>; // file name -> blob id
+  lastSync?: number;
+  // legacy (before 6 Dec 2026)
   codeSha?: string;
   jsonSha?: string;
-  codeHash?: string; // hash of code at last sync
   dirty?: boolean;
-  lastSync?: number;
-  renameFrom?: string; // previous folder, removed on the next push after a rename
-  repo?: string; // owner/name this project was synced with
+  renameFrom?: string;
 }
 
 /** A saved state of a project: code, seed, parameters, pens, print and animation settings. */
