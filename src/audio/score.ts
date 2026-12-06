@@ -670,7 +670,7 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
   colour.frequency.value = 20000;
   if (inp.theme === "glass-seam") { colour.type = "highshelf"; colour.frequency.value = 3500; colour.gain.value = 5; wet.gain.value = 0.16; }
   else if (inp.theme === "inside-out") { colour.frequency.value = 3200; colour.Q.value = 0.6; wet.gain.value = 0.2; }
-  else if (inp.theme === "raw-hem") { colour.frequency.value = 6500; colour.Q.value = 0.5; wet.gain.value = 0.13; dry.gain.value = 0.9; }
+  else if (inp.theme === "raw-hem") { colour.frequency.value = 6500; colour.Q.value = 0.5; wet.gain.value = 0.06; dry.gain.value = 0.95; }
   if (inp.theme === "glass-seam") {
     // no body: everything below the glass is taken away
     const hp = ctx.createBiquadFilter();
@@ -905,37 +905,44 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
       // stutters. Hard starts, abrupt stops, no tails; warmth from low-mid weight and saturation.
       const tp = k.tape!;
       const I = intensity(inp, first);
+      // mostly very short cracks; a longer one only now and then
+      const crackLen = (size: number) => (r() < 0.8 ? 0.003 + r() * 0.012 : 0.015 + size * 0.03);
       const hit = (t: number, v: number, pan: number, size: number) => {
         const x = r();
-        if (x < 0.3) tp.grit(t, 0.008 + size * 0.045, 3 + r() * 22, 3 + r() * 6, v, pan, r, 1800 + r() * 3500);
-        else if (x < 0.5) tp.slam(t, 120 + r() * 160, 38 + r() * 24, 0.04 + size * 0.08, 4 + r() * 7, v * 1.2, pan);
-        else if (x < 0.65) tp.pulse(t, 55 + r() * 190, 0.012 + size * 0.035, 0.1 + r() * 0.4, 2 + r() * 4, v * 0.8, pan);
-        else if (x < 0.8) { tp.snap(t, v * 1.6, pan, r); if (r() < 0.35) tp.snap(t + 0.006 + r() * 0.02, v, pan, r); }
-        else {
+        if (x < 0.24) tp.grit(t, crackLen(size), 2 + r() * 24, 3 + r() * 6, v, pan, r, 1500 + r() * 4500);
+        else if (x < 0.38) tp.slam(t, 110 + r() * 170, 36 + r() * 26, 0.022 + size * 0.035, 3 + r() * 7, v * 1.1, pan);
+        else if (x < 0.48) tp.pulse(t, 55 + r() * 190, 0.006 + size * 0.018, 0.1 + r() * 0.4, 2 + r() * 4, v * 0.75, pan);
+        else if (x < 0.6) { tp.snap(t, v * 1.4, pan, r); if (r() < 0.3) tp.snap(t + 0.005 + r() * 0.018, v * 0.8, pan, r); }
+        else if (x < 0.67) {
           // jagged stutter: irregular gaps, uneven levels, no settling
           let tt = t;
-          for (let q = 0, n = 3 + Math.floor(r() * 5); q < n; q++) { tp.grit(tt, 0.004 + r() * 0.012, 2 + r() * 14, 5, v * (0.5 + r() * 0.6), pan, r, 2500 + r() * 3000); tt += 0.008 + r() * 0.035; }
+          for (let q = 0, n = 3 + Math.floor(r() * 4); q < n; q++) { tp.grit(tt, 0.002 + r() * 0.005, 2 + r() * 14, 5, v * (0.5 + r() * 0.5), pan, r, 2500 + r() * 3000); tt += 0.008 + r() * 0.035; }
         }
+        else if (x < 0.75) tp.grit(t, 0.002 + r() * 0.006, 1 + r() * 2, 2, v * 0.6, pan, r, 9000); // fizz
+        else if (x < 0.82) for (let q = 0, n = 3 + Math.floor(r() * 4); q < n; q++) tp.snap(t + r() * 0.06, v * (0.25 + r() * 0.35), pan + (r() - 0.5) * 0.3, r); // dust
+        else if (x < 0.89) tp.blip(t, 280 + r() * 700, 0.004 + r() * 0.006, v * 0.5, pan, { square: true, levels: 3 }); // low tick
+        else if (x < 0.95) tp.slam(t, 900 + r() * 1400, 80 + r() * 120, 0.012 + r() * 0.02, 3, v * 0.6, pan); // pitch drop
+        else { const f = 70 + r() * 140; tp.pulse(t, f, 0.02 + r() * 0.03, 0.3, 3, v * 0.5, pan - 0.2); tp.pulse(t, f * (1.03 + r() * 0.04), 0.02 + r() * 0.03, 0.3, 3, v * 0.5, pan + 0.2); } // beating pair
       };
-      for (const e of clusters(inp, r, first, L - 0.5, 2.6 + pace * 3.4, coupling, 0.6, I)) {
+      for (const e of clusters(inp, r, first, L - 0.5, 1.5 + pace * 2.2, coupling, 0.45, (t) => 0.25 + 0.6 * I(t))) {
         if (mid.some((c) => e.t > c - 0.5 && e.t < c + 0.8)) continue; // room around the slam
-        hit(e.t, (0.07 + e.size * 0.14) * (0.4 + 0.6 * I(e.t)), e.pan, e.size);
+        hit(e.t, (0.06 + e.size * 0.1) * (0.5 + 0.5 * I(e.t)), e.pan, e.size);
       }
       // long strokes: an uneven grind whose length follows the stroke
-      for (const st of fragments(inp, r, 1.2, 0.35 + coupling * 0.4)) {
-        const end = Math.min(L - 0.4, st.t + Math.min(0.8, 0.12 + 0.7 * Math.pow(st.len / maxLen, 0.7)));
+      for (const st of fragments(inp, r, 1.6, 0.25 + coupling * 0.3)) {
+        const end = Math.min(L - 0.4, st.t + Math.min(0.6, 0.1 + 0.5 * Math.pow(st.len / maxLen, 0.7)));
         const pn = (r() - 0.5) * 1.2;
-        for (let tt = st.t; tt < end; tt += 0.012 + Math.pow(r(), 2) * 0.07) {
-          const v = 0.07 * (0.5 + I(tt)) * (0.4 + r() * 0.8);
-          if (r() < 0.7) tp.grit(tt, 0.005 + r() * 0.02, 4 + r() * 16, 4, v, pn + (r() - 0.5) * 0.2, r, 2200);
+        for (let tt = st.t; tt < end; tt += 0.016 + Math.pow(r(), 2) * 0.08) {
+          const v = 0.055 * (0.5 + I(tt)) * (0.4 + r() * 0.8);
+          if (r() < 0.7) tp.grit(tt, 0.003 + r() * 0.008, 4 + r() * 16, 4, v, pn + (r() - 0.5) * 0.2, r, 2200);
           else tp.pulse(tt, 50 + r() * 120, 0.015, 0.3, 3, v, pn);
         }
       }
       // meeting points: no tune, a hard synthetic slam, then a held breath
       const slam = (c: number, v: number) => {
         tp.slam(c, 210, 42, 0.14, 9, v * 1.6, 0);
-        tp.grit(c, 0.05, 6, 6, v, -0.3, r, 3000);
-        tp.grit(c + 0.004, 0.035, 11, 6, v * 0.8, 0.3, r, 2500);
+        tp.grit(c, 0.025, 6, 6, v, -0.3, r, 3000);
+        tp.grit(c + 0.004, 0.018, 11, 6, v * 0.8, 0.3, r, 2500);
         tp.snap(c, v * 1.8, 0, r);
         tp.pulse(c + 0.01, 62, 0.08, 0.3, 5, v * 0.6, 0);
       };
@@ -988,7 +995,8 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
     for (let i = 0; i < d.length; i++) { const v = Math.abs(d[i]); if (v > peak) peak = v; sum += v * v; cnt++; }
   }
   const rms = Math.sqrt(sum / Math.max(1, cnt));
-  const gain = Math.min(Math.pow(10, -16 / 20) / Math.max(rms, 1e-6), Math.pow(10, -1 / 20) / Math.max(peak, 1e-6));
+  const target = inp.theme === "raw-hem" ? -19 : -16; // Raw Hem sits a little lower
+  const gain = Math.min(Math.pow(10, target / 20) / Math.max(rms, 1e-6), Math.pow(10, -1 / 20) / Math.max(peak, 1e-6));
   for (let ch = 0; ch < buf.numberOfChannels; ch++) {
     const d = buf.getChannelData(ch);
     for (let i = 0; i < d.length; i++) d[i] *= gain;
