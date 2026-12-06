@@ -25,7 +25,7 @@ export const THEMES: { id: string; name: string; sub: string }[] = [
   { id: "late-room", name: "Late Room", sub: "piano and double bass, sparse" },
   { id: "glass-seam", name: "Glass Seam", sub: "cold · digital tones, clicks, a line that keeps mutating" },
   { id: "inside-out", name: "Inside Out", sub: "between · sparks, arcing, relays, tuned taps" },
-  { id: "raw-hem", name: "Raw Hem", sub: "warm · wood, paper, knocks, no melody" },
+  { id: "raw-hem", name: "Raw Hem", sub: "warm · crunched noise, clipped thumps, snaps, no melody" },
 ];
 const TECH = new Set(["glass-seam", "inside-out", "raw-hem"]);
 
@@ -89,7 +89,68 @@ interface Tape {
   data(t: number, dur: number, hold: number, vel: number, pan: number, r: () => number): void;
   blip(t: number, f: number, dur: number, vel: number, pan: number, o?: { square?: boolean; levels?: number; from?: number; decay?: boolean }): void;
   relay(t: number, vel: number, pan: number, r: () => number): void;
+  grit(t: number, dur: number, hold: number, drive: number, vel: number, pan: number, r: () => number, cutoff?: number): void;
+  slam(t: number, f0: number, f1: number, dur: number, drive: number, vel: number, pan: number): void;
+  pulse(t: number, f: number, dur: number, width: number, drive: number, vel: number, pan: number): void;
+  snap(t: number, vel: number, pan: number, r: () => number): void;
 }
+const shape = (x: number, drive: number) => Math.tanh(x * drive) / Math.tanh(drive);
+/** write with a hard gate: near-instant attack, abrupt stop (no tail) */
+function gate(i: number, n: number) {
+  const a = 0.00015 * SR, b = 0.0008 * SR;
+  return Math.min(1, i / a, (n - i) / b);
+}
+Tape.prototype.grit = function (this: Tape, t, dur, hold, drive, vel, pan, r, cutoff = 4000) {
+  const i0 = Math.max(0, Math.round(t * SR)), n = Math.min(this.L.length - i0, Math.round(dur * SR));
+  const [gl, gr] = panGains(pan);
+  const k = 1 - Math.exp((-2 * Math.PI * cutoff) / SR);
+  let v = 0, y = 0;
+  const h = Math.max(1, Math.round(hold));
+  for (let i = 0; i < n; i++) {
+    if (i % h === 0) v = r() * 2 - 1;
+    y += k * (v - y);
+    const o = shape(y * 1.6, drive) * vel * gate(i, n);
+    this.L[i0 + i] += o * gl;
+    this.R[i0 + i] += o * gr;
+  }
+  this.used = true;
+};
+Tape.prototype.slam = function (this: Tape, t, f0, f1, dur, drive, vel, pan) {
+  const i0 = Math.max(0, Math.round(t * SR)), n = Math.min(this.L.length - i0, Math.round(dur * SR));
+  const [gl, gr] = panGains(pan);
+  const sweep = Math.round(0.03 * SR);
+  let ph = 0;
+  for (let i = 0; i < n; i++) {
+    ph += (2 * Math.PI * f0 * Math.pow(f1 / f0, Math.min(1, i / sweep))) / SR;
+    const o = shape(Math.sin(ph) * (1 - (0.5 * i) / n), drive) * vel * gate(i, n);
+    this.L[i0 + i] += o * gl;
+    this.R[i0 + i] += o * gr;
+  }
+  this.used = true;
+};
+Tape.prototype.pulse = function (this: Tape, t, f, dur, width, drive, vel, pan) {
+  const i0 = Math.max(0, Math.round(t * SR)), n = Math.min(this.L.length - i0, Math.round(dur * SR));
+  const [gl, gr] = panGains(pan);
+  let ph = 0;
+  for (let i = 0; i < n; i++) {
+    ph += (f * (1 - (0.15 * i) / n)) / SR;
+    const o = shape((ph % 1 < width ? 1 : -1) * 0.7, drive) * vel * gate(i, n);
+    this.L[i0 + i] += o * gl;
+    this.R[i0 + i] += o * gr;
+  }
+  this.used = true;
+};
+Tape.prototype.snap = function (this: Tape, t, vel, pan, r) {
+  const i0 = Math.max(0, Math.round(t * SR));
+  const [gl, gr] = panGains(pan);
+  const n = 2 + Math.floor(r() * 5);
+  for (let i = 0; i < n + 2 && i0 + i < this.L.length; i++) {
+    const o = (i < n ? (i % 2 ? -1 : 1) : -0.5) * vel * (1 - i / (n + 3));
+    this.L[i0 + i] += o * gl;
+    this.R[i0 + i] += o * gr;
+  }
+  this.used = true;
+};
 Tape.prototype.spark = function (this: Tape, t, vel, pan, r) {
   const i0 = Math.max(0, Math.round(t * SR)), nd = Math.round((0.008 + r() * 0.018) * SR), n = Math.min(this.L.length - i0, nd);
   const [gl, gr] = panGains(pan);
@@ -609,7 +670,7 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
   colour.frequency.value = 20000;
   if (inp.theme === "glass-seam") { colour.type = "highshelf"; colour.frequency.value = 3500; colour.gain.value = 5; wet.gain.value = 0.16; }
   else if (inp.theme === "inside-out") { colour.frequency.value = 3200; colour.Q.value = 0.6; wet.gain.value = 0.2; }
-  else if (inp.theme === "raw-hem") { colour.frequency.value = 3800; colour.Q.value = 0.5; wet.gain.value = 0.26; dry.gain.value = 0.85; }
+  else if (inp.theme === "raw-hem") { colour.frequency.value = 6500; colour.Q.value = 0.5; wet.gain.value = 0.13; dry.gain.value = 0.9; }
   if (inp.theme === "glass-seam") {
     // no body: everything below the glass is taken away
     const hp = ctx.createBiquadFilter();
@@ -619,7 +680,7 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
   } else if (inp.theme === "raw-hem") {
     const sat = ctx.createWaveShaper();
     const curve = new Float32Array(1024);
-    for (let i = 0; i < curve.length; i++) { const x = (i / 511.5) - 1; curve[i] = Math.tanh(x * 1.8) / Math.tanh(1.8); }
+    for (let i = 0; i < curve.length; i++) { const x = (i / 511.5) - 1; curve[i] = Math.tanh(x * 2.6) / Math.tanh(2.6); }
     sat.curve = curve;
     bus.connect(sat).connect(colour);
   } else bus.connect(colour);
@@ -840,31 +901,46 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
       break;
     }
     case "raw-hem": {
-      // warm, no melody, no beds: wood, paper, thuds and knocks distributed like weather; pacing and intensity
-      // build the scape; long strokes become a bouncing run of taps coming to rest.
+      // warm, no melody, synthetic and rough: crunched noise, clipped thumps, buzz grains, snaps and jagged
+      // stutters. Hard starts, abrupt stops, no tails; warmth from low-mid weight and saturation.
+      const tp = k.tape!;
       const I = intensity(inp, first);
-      for (const e of clusters(inp, r, first, L - 0.5, 2.4 + pace * 3.2, coupling, 0.62, I)) {
-        if (mid.some((c) => e.t > c - 0.5 && e.t < c + 0.8)) continue; // room around the knock
-        const it = I(e.t), x = r(), v = (0.06 + e.size * 0.12) * (0.4 + 0.6 * it);
-        if (x < 0.42) k.wood(e.t, 140 + Math.pow(r(), 1.5) * 760, v, e.pan);
-        else if (x < 0.6) k.paper(e.t, 0.03 + e.size * 0.2, v * 0.7, e.pan, 900 + r() * 1100);
-        else if (x < 0.75) k.thud(e.t, v * 1.8, e.pan);
-        else if (x < 0.9) k.click(e.t, v * 0.9, 600 + r() * 1600, e.pan, 0.008 + r() * 0.02, 2);
-        else { k.wood(e.t, 200 + r() * 400, v, e.pan); k.wood(e.t + 0.03 + r() * 0.06, 180 + r() * 400, v * 0.7, e.pan); } // knuckle
-      }
-      for (const st of fragments(inp, r, 1.2, 0.35 + coupling * 0.4)) {
-        let tt = st.t, g = 0.09 + 0.12 * Math.pow(st.len / maxLen, 0.6), v = 0.1 * (0.5 + I(st.t));
-        const f = 160 + r() * 380, pn = (r() - 0.5) * 1.2;
-        while (g > 0.012 && tt < L - 0.4) { k.wood(tt, f * (1 + (r() - 0.5) * 0.06), v, pn); tt += g; g *= 0.72; v *= 0.82; }
-      }
-      // meeting points: no tune, a knock (several objects at once), then a held breath
-      const knock = (c: number, v: number) => {
-        for (let j = 0; j < 5; j++) k.wood(c + r() * 0.045, 160 + r() * 520, v * (0.6 + r() * 0.4), (r() - 0.5) * 0.5);
-        k.thud(c, v * 2.2, 0);
-        k.paper(c, 0.1, v * 0.6, 0, 1800);
+      const hit = (t: number, v: number, pan: number, size: number) => {
+        const x = r();
+        if (x < 0.3) tp.grit(t, 0.008 + size * 0.045, 3 + r() * 22, 3 + r() * 6, v, pan, r, 1800 + r() * 3500);
+        else if (x < 0.5) tp.slam(t, 120 + r() * 160, 38 + r() * 24, 0.04 + size * 0.08, 4 + r() * 7, v * 1.2, pan);
+        else if (x < 0.65) tp.pulse(t, 55 + r() * 190, 0.012 + size * 0.035, 0.1 + r() * 0.4, 2 + r() * 4, v * 0.8, pan);
+        else if (x < 0.8) { tp.snap(t, v * 1.6, pan, r); if (r() < 0.35) tp.snap(t + 0.006 + r() * 0.02, v, pan, r); }
+        else {
+          // jagged stutter: irregular gaps, uneven levels, no settling
+          let tt = t;
+          for (let q = 0, n = 3 + Math.floor(r() * 5); q < n; q++) { tp.grit(tt, 0.004 + r() * 0.012, 2 + r() * 14, 5, v * (0.5 + r() * 0.6), pan, r, 2500 + r() * 3000); tt += 0.008 + r() * 0.035; }
+        }
       };
-      for (const c of mid) knock(c, 0.13);
-      knock(L, 0.16);
+      for (const e of clusters(inp, r, first, L - 0.5, 2.6 + pace * 3.4, coupling, 0.6, I)) {
+        if (mid.some((c) => e.t > c - 0.5 && e.t < c + 0.8)) continue; // room around the slam
+        hit(e.t, (0.07 + e.size * 0.14) * (0.4 + 0.6 * I(e.t)), e.pan, e.size);
+      }
+      // long strokes: an uneven grind whose length follows the stroke
+      for (const st of fragments(inp, r, 1.2, 0.35 + coupling * 0.4)) {
+        const end = Math.min(L - 0.4, st.t + Math.min(0.8, 0.12 + 0.7 * Math.pow(st.len / maxLen, 0.7)));
+        const pn = (r() - 0.5) * 1.2;
+        for (let tt = st.t; tt < end; tt += 0.012 + Math.pow(r(), 2) * 0.07) {
+          const v = 0.07 * (0.5 + I(tt)) * (0.4 + r() * 0.8);
+          if (r() < 0.7) tp.grit(tt, 0.005 + r() * 0.02, 4 + r() * 16, 4, v, pn + (r() - 0.5) * 0.2, r, 2200);
+          else tp.pulse(tt, 50 + r() * 120, 0.015, 0.3, 3, v, pn);
+        }
+      }
+      // meeting points: no tune, a hard synthetic slam, then a held breath
+      const slam = (c: number, v: number) => {
+        tp.slam(c, 210, 42, 0.14, 9, v * 1.6, 0);
+        tp.grit(c, 0.05, 6, 6, v, -0.3, r, 3000);
+        tp.grit(c + 0.004, 0.035, 11, 6, v * 0.8, 0.3, r, 2500);
+        tp.snap(c, v * 1.8, 0, r);
+        tp.pulse(c + 0.01, 62, 0.08, 0.3, 5, v * 0.6, 0);
+      };
+      for (const c of mid) slam(c, 0.14);
+      slam(L, 0.17);
       break;
     }
     default: {
@@ -882,7 +958,7 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
     }
   }
   // one soft first sound with the first mark, so the music never starts abruptly
-  if (inp.theme === "raw-hem") k.wood(first, 220, 0.06, 0);
+  if (inp.theme === "raw-hem") k.tape!.snap(first, 0.12, 0, r);
   else if (TECH.has(inp.theme)) k.click(first, 0.08, 3200, 0, 0.005);
   else k.felt(first, 62, 2.2, 0.04);
 
