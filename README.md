@@ -22,7 +22,7 @@ Variations (inspector › Variations): saved states inside one project, so varia
 
 Storage: on the device, offline; optional GitHub sync to a private repo (Projects › GitHub sync, needs a fine-grained token with Contents read/write on that repo). Each project is a readable folder `projects/<yyyy-mm>_<name>/` with `project.json` (variations included), `sketch.ts`, `thumb.jpg`, `assets/` and `variations/<id>.jpg`; edits to `sketch.ts` in the repo arrive in the app. Renaming a project moves its folder on the next sync.
 
-Sync is automatic once the token is set: a few seconds after an edit, when you return to the app, when the connection comes back, every 90 s while open, and straight away when you switch away from the app (before iPad suspends it). Every sync pulls before it pushes, so changes from the other device are never overwritten; if both devices changed the same project, both are kept (the other one as "<name> (other version)"). A new device with sync set up downloads all projects on first launch.
+Sync is automatic once the token is set: a few seconds after an edit, when you return to the app, when the connection comes back, every 90 s while open, and straight away when you switch away from the app (before iPad suspends it). Every sync pulls before it pushes, so changes from the other device are never overwritten; if both devices changed the same project, both are kept (the other one as "<name> (other version)"). A new device with sync set up downloads all projects on first launch. Deleting a synced project removes it from GitHub and your other devices (queued if offline).
 
 In code: `s.layer('Ink', { brush: 'wc-wash' })` sets a brush; `layer.add(path, { key, color })` sets a per-path animation key and colour.
 

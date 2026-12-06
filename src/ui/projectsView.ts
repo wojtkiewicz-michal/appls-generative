@@ -9,6 +9,8 @@ export interface GalleryHooks {
   open: (p: Project, variationId?: string) => Promise<void>;
   /** Called after a project was renamed, duplicated or deleted. */
   changed: (p: Project | null) => void;
+  /** Delete a project here and, when synced, from GitHub (all devices). */
+  remove: (p: Project) => Promise<void>;
 }
 
 const fmtDate = (t: number) => new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
@@ -75,9 +77,9 @@ export async function renderGallery(root: HTMLElement, o: GalleryHooks): Promise
     const del = h("button", { class: "link" }, "Delete");
     del.onclick = async () => {
       if (p.id === o.currentId()) return alert("This project is open. Open another one before deleting it.");
-      if (!confirm(`Delete “${p.name}” and its ${nv} variation${nv === 1 ? "" : "s"} from this device? The GitHub copy is kept.`)) return;
-      await store.remove(p.id);
-      for (const a of await assetStore.list(p.id)) await assetStore.remove(a.key);
+      const where = p.sync?.path ? "from this device, GitHub and your other devices" : "from this device";
+      if (!confirm(`Delete “${p.name}” and its ${nv} variation${nv === 1 ? "" : "s"} ${where}? This cannot be undone.`)) return;
+      await o.remove(p);
       o.changed(null);
       renderGallery(root, o);
     };

@@ -142,7 +142,7 @@ export async function pushProject(c: SyncConfig, p: Project): Promise<void> {
     const commit = await api<{ sha: string }>(c, "/git/commits", { method: "POST", body: JSON.stringify({ message, tree: t.sha, parents: [head.commitSha] }) });
     try {
       await api(c, `/git/refs/heads/${c.branch}`, { method: "PATCH", body: JSON.stringify({ sha: commit.sha }) });
-      p.sync = { ...(p.sync ?? {}), path: folder, jsonSha, codeSha, codeHash: hashCode(p.code), dirty: false, lastSync: Date.now(), renameFrom: undefined };
+      p.sync = { ...(p.sync ?? {}), path: folder, jsonSha, codeSha, codeHash: hashCode(p.code), dirty: false, lastSync: Date.now(), renameFrom: undefined, repo: c.repo };
       for (const u of uploaded) {
         const r = recs.find((x) => x.key === u.key);
         if (r) await assetStore.put({ ...r, sha: u.sha });
@@ -163,13 +163,43 @@ export interface PullResult {
   added: number;
   updated: number;
   conflicts: number;
+  removed: number;
+}
+
+// Deleted projects: their folders are removed from GitHub; queued here while offline so a pull doesn't bring them back.
+const TOMB = "appls.deleted";
+const tombs = (): string[] => { try { return JSON.parse(localStorage.getItem(TOMB) || "[]"); } catch { return []; } };
+const setTombs = (t: string[]) => localStorage.setItem(TOMB, JSON.stringify([...new Set(t)]));
+export function queueDelete(folders: string[]) { setTombs([...tombs(), ...folders]); }
+
+/** Remove queued project folders from GitHub (one commit). */
+export async function flushDeletes(c: SyncConfig): Promise<number> {
+  const queued = tombs();
+  if (!queued.length) return 0;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const head = await headTree(c);
+    const remote = await api<{ tree: { path: string; type: string }[] }>(c, `/git/trees/${head.treeSha}?recursive=1`);
+    const del = remote.tree.filter((e) => e.type === "blob" && queued.some((f) => e.path.startsWith(`projects/${f}/`)));
+    if (!del.length) { setTombs([]); return 0; }
+    const t = await api<{ sha: string }>(c, "/git/trees", { method: "POST", body: JSON.stringify({ base_tree: head.treeSha, tree: del.map((e) => ({ path: e.path, mode: "100644", type: "blob", sha: null })) }) });
+    const commit = await api<{ sha: string }>(c, "/git/commits", { method: "POST", body: JSON.stringify({ message: `Delete ${queued.join(", ")}`, tree: t.sha, parents: [head.commitSha] }) });
+    try {
+      await api(c, `/git/refs/heads/${c.branch}`, { method: "PATCH", body: JSON.stringify({ sha: commit.sha }) });
+      setTombs(tombs().filter((f) => !queued.includes(f)));
+      return queued.length;
+    } catch (e) {
+      if (attempt) throw e;
+    }
+  }
+  return 0;
 }
 
 /** Bring remote changes in. Local unsynced edits are never overwritten: a conflict keeps both. */
 export async function pullAll(c: SyncConfig): Promise<PullResult> {
-  const res: PullResult = { added: 0, updated: 0, conflicts: 0 };
+  const res: PullResult = { added: 0, updated: 0, conflicts: 0, removed: 0 };
+  const deleted = new Set(tombs());
   const head = await headTree(c);
-  const tree = await api<{ tree: { path: string; sha: string; type: string }[] }>(c, `/git/trees/${head.treeSha}?recursive=1`);
+  const tree = await api<{ tree: { path: string; sha: string; type: string }[]; truncated?: boolean }>(c, `/git/trees/${head.treeSha}?recursive=1`);
   const folders = new Map<string, { json?: string; code?: string; thumb?: string; assets?: { name: string; sha: string }[]; vthumbs?: Map<string, string> }>();
   for (const e of tree.tree) {
     const vm = e.type === "blob" && e.path.match(/^projects\/([^/]+)\/variations\/([^/]+)\.jpg$/);
@@ -197,13 +227,16 @@ export async function pullAll(c: SyncConfig): Promise<PullResult> {
   const local = await store.list();
   const text = async (sha: string) => dec.decode(unb64((await api<{ content: string }>(c, `/git/blobs/${sha}`)).content));
   for (const [folder, f] of folders) {
-    if (!f.json || !f.code) continue;
+    if (!f.json || !f.code || deleted.has(folder)) continue;
     // folder this device renamed away from: skip unless the other device changed it meanwhile (then keep both)
     const renamedHere = local.find((p) => p.sync?.renameFrom === folder);
     if (renamedHere && renamedHere.sync?.jsonSha === f.json && renamedHere.sync?.codeSha === f.code) continue;
     let mine = renamedHere ?? local.find((p) => p.sync?.path === folder);
     if (mine && !mine.sync?.dirty) await syncAssets(c, mine.id, f.assets ?? []);
-    if (mine && mine.sync?.jsonSha === f.json && mine.sync?.codeSha === f.code) continue;
+    if (mine && mine.sync?.jsonSha === f.json && mine.sync?.codeSha === f.code) {
+      if (mine.sync.repo !== c.repo && !mine.sync.dirty) await store.put({ ...mine, sync: { ...mine.sync, repo: c.repo } });
+      continue;
+    }
     const remote = JSON.parse(await text(f.json)) as Project;
     remote.code = await text(f.code);
     const jpeg = async (sha: string) => "data:image/jpeg;base64," + (await api<{ content: string }>(c, `/git/blobs/${sha}`)).content.replace(/\n/g, "");
@@ -218,7 +251,7 @@ export async function pullAll(c: SyncConfig): Promise<PullResult> {
       mine = local.find((p) => p.id === remote.id && !!p.sync?.path && p.sync.path !== folder && !folders.has(p.sync.path));
       moved = !!mine;
     }
-    remote.sync = { path: folder, jsonSha: f.json, codeSha: f.code, codeHash: hashCode(remote.code), dirty: false, lastSync: Date.now() };
+    remote.sync = { path: folder, jsonSha: f.json, codeSha: f.code, codeHash: hashCode(remote.code), dirty: false, lastSync: Date.now(), repo: c.repo };
     if (!mine) {
       const byId = local.find((p) => p.id === remote.id);
       if (byId && !byId.sync?.path) remote.id = crypto.randomUUID();
@@ -236,6 +269,16 @@ export async function pullAll(c: SyncConfig): Promise<PullResult> {
       await store.put({ ...mine, sync: { ...mine.sync!, jsonSha: f.json, codeSha: f.code } });
       await syncAssets(c, copyId, f.assets ?? []);
       res.conflicts++;
+    }
+  }
+  // deleted on another device: its folder is gone. Remove it here too, unless it has unsynced edits (then it goes back up).
+  if (!tree.truncated && folders.size) {
+    for (const p of await store.list()) {
+      const path = p.sync?.path;
+      if (!path || p.sync?.repo !== c.repo || p.sync?.dirty || p.sync?.renameFrom || folders.has(path)) continue;
+      await store.remove(p.id);
+      for (const a of await assetStore.list(p.id)) await assetStore.remove(a.key);
+      res.removed++;
     }
   }
   return res;

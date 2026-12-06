@@ -10,7 +10,7 @@ import { buildTimeline, type Timeline } from "./anim/timeline";
 import { drawMotionFrame, motionScore, motionView } from "./anim/motion";
 import type { AssetPayload } from "./assets";
 import { renderScore } from "./audio/score";
-import { getConfig, pullAll, pushProject, SyncConflict } from "./sync";
+import { flushDeletes, getConfig, pullAll, pushProject, queueDelete, SyncConflict } from "./sync";
 import { addFiles, guideBitmap, kindOf, payloadFor } from "./assets";
 import { assetStore } from "./store";
 import type { AssetRec } from "./model";
@@ -147,6 +147,13 @@ async function showGallery() {
       if (p.id !== project.id) await loadProject((await store.get(p.id)) ?? p);
       if (variationId) await chooseVariation(variationId);
       setMode("studio");
+    },
+    remove: async (p) => {
+      const folders = [p.sync?.path, p.sync?.renameFrom].filter((f): f is string => !!f);
+      if (folders.length && getConfig()) queueDelete(folders);
+      await store.remove(p.id);
+      for (const a of await assetStore.list(p.id)) await assetStore.remove(a.key);
+      if (folders.length) autoSync(true);
     },
     changed: (p) => {
       if (p && p.id === project.id) { project.name = p.name; project.sync = p.sync; nameInput.value = p.name; sizeName(); }
@@ -957,8 +964,14 @@ async function doSync(): Promise<string> {
   if (!navigator.onLine) return "Offline · will sync when online";
   if (savePending) await saveNow();
   clearTimeout(pushTimer);
+  const gone = await flushDeletes(cfg);
   const r = await pullAll(cfg);
-  const fresh = await store.get(project.id);
+  let fresh = await store.get(project.id);
+  if (!fresh) {
+    // the open project was deleted on another device: open the most recent remaining one
+    const rest = (await store.list()).sort((a, b) => b.updated - a.updated);
+    if (rest[0]) { await loadProject(rest[0]); fresh = rest[0]; }
+  }
   const remoteChangedOpen = !!fresh && (fresh.sync?.codeSha !== project.sync?.codeSha || fresh.sync?.jsonSha !== project.sync?.jsonSha);
   if (remoteChangedOpen && !savePending && !project.sync?.dirty) await loadProject(fresh!, true);
   await adoptRemoteShas();
@@ -974,14 +987,15 @@ async function doSync(): Promise<string> {
       // the other device pushed in the same moment: pull again (keeps its version as a copy), then push
       if (!(e instanceof SyncConflict) || attempt > 1) throw e;
       const r2 = await pullAll(cfg);
-      r.added += r2.added; r.updated += r2.updated; r.conflicts += r2.conflicts;
+      r.added += r2.added; r.updated += r2.updated; r.conflicts += r2.conflicts; r.removed += r2.removed;
       await adoptRemoteShas();
     }
   }
   lastSyncAt = Date.now();
-  if (mode === "gallery" && (r.added || r.updated || r.conflicts)) showGallery();
+  if (mode === "gallery" && (r.added || r.updated || r.conflicts || r.removed || gone)) showGallery();
   const t = new Date(lastSyncAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  const extra = r.added || r.updated || r.conflicts ? ` · ${r.added} new, ${r.updated} updated${r.conflicts ? `, ${r.conflicts} kept as copies` : ""}` : "";
+  const parts = [r.added && `${r.added} new`, r.updated && `${r.updated} updated`, r.removed && `${r.removed} removed`, r.conflicts && `${r.conflicts} kept as copies`].filter(Boolean);
+  const extra = parts.length ? ` · ${parts.join(", ")}` : "";
   return `Synced ${t}${extra}`;
 }
 /** After a clash the open project's record was updated in storage; keep the in-memory copy in step. */

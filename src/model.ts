@@ -142,6 +142,7 @@ export interface SyncState {
   dirty?: boolean;
   lastSync?: number;
   renameFrom?: string; // previous folder, removed on the next push after a rename
+  repo?: string; // owner/name this project was synced with
 }
 
 /** A saved state of a project: code, seed, parameters, pens, print and animation settings. */
