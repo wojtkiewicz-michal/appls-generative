@@ -23,6 +23,7 @@ import { DEFAULT_PLOT, estimatePlot, fmtDuration, type PlotSettings } from "./pl
 import { openExport } from "./ui/exportSheet";
 import { openNewProject, openSync } from "./ui/projectsSheet";
 import { renderGallery } from "./ui/projectsView";
+import { outdatedTemplate, updateFromTemplate } from "./templateUpdate";
 import { apply as applyVariation, differs, migratePresets, nextName, renameProject, snapshot, updateFrom } from "./variations";
 import { h, clear, overlay } from "./ui/dom";
 
@@ -50,6 +51,8 @@ const newBtn = h("button", { class: "btn primary" }, "New project");
 const syncCount = h("span", { class: "badge" }, "");
 const syncBtn = h("button", { class: "btn", title: "Sync with GitHub" }, ["Sync", syncCount]);
 const diskBtn = h("button", { class: "btn", title: "Save every project's code, settings, variations and assets to a folder" }, "Save all to disk");
+const tplCount = h("span", { class: "badge" }, "");
+const tplBtn = h("button", { class: "btn", title: "Bring projects made from an artwork template up to its latest code" }, ["Update from templates", tplCount]);
 const toast = h("div", { class: "toast", role: "status", "aria-live": "polite" });
 const codeToggle = h("button", { class: "btn small codeToggle" }, "Code");
 const statusEl = h("span", { class: "muted hide-sm statusmsg", style: "font-size:12px" }, "");
@@ -61,7 +64,7 @@ const trackBtns: Record<Track, HTMLElement> = {
 };
 const track = h("div", { class: "seg", role: "group", "aria-label": "Output track" }, Object.values(trackBtns));
 const studioOnly = [tagLabel, nameInput, varLabel, codeToggle, track, exportBtn];
-const galleryOnly = [diskBtn, newBtn];
+const galleryOnly = [tplBtn, diskBtn, newBtn];
 const header = h("header", { class: "top" }, [
   h("span", { class: "brand" }, "APPLS"),
   h("span", { class: "divider" }),
@@ -75,6 +78,7 @@ const header = h("header", { class: "top" }, [
   h("span", { class: "spacer" }),
   statusEl,
   exportBtn,
+  tplBtn,
   diskBtn,
   syncBtn,
   newBtn,
@@ -143,7 +147,7 @@ function setMode(m: "gallery" | "studio") {
   for (const e of galleryOnly) e.style.display = m === "gallery" ? "" : "none";
   workEl.style.display = m === "studio" ? "" : "none";
   galleryEl.style.display = m === "gallery" ? "" : "none";
-  if (m === "gallery") showGallery();
+  if (m === "gallery") { showGallery(); refreshTemplateCount(); }
   else { resizeCanvas(); if (needsFit) { needsFit = false; fit(); } requestDraw(); }
 }
 async function showGallery() {
@@ -180,6 +184,32 @@ diskBtn.onclick = async () => {
   try { flash(await saveAllToDisk()); }
   catch (e) { flash(`Could not save: ${(e as Error).message}`); }
   finally { diskBtn.removeAttribute("disabled"); }
+};
+async function refreshTemplateCount() {
+  const list = (await store.list()).filter((p) => outdatedTemplate(p));
+  tplCount.textContent = list.length ? String(list.length) : "";
+  tplBtn.style.display = mode === "gallery" && list.length ? "" : "none";
+  return list;
+}
+tplBtn.onclick = async () => {
+  if (savePending) await saveNow();
+  const list = await refreshTemplateCount();
+  if (!list.length) return flash("All template projects are up to date.");
+  const names = list.map((p) => `• ${p.tag ? p.tag + " " : ""}${p.name} (${outdatedTemplate(p)})`).join("\n");
+  const ok = confirm(`Update ${list.length} project${list.length > 1 ? "s" : ""} to the latest template code?\n\n${names}\n\nParameter values, seed, pens and settings stay. Each project's current state is kept as a variation "Before template update".`);
+  if (!ok) return;
+  let n = 0;
+  for (const p of list) {
+    const fresh = (await store.get(p.id)) ?? p;
+    if (!updateFromTemplate(fresh)) continue;
+    await store.put(fresh);
+    n++;
+    if (project && fresh.id === project.id) await loadProject(fresh, true);
+  }
+  await refreshTemplateCount();
+  refreshPending(0);
+  if (mode === "gallery") showGallery();
+  flash(`Updated ${n} project${n === 1 ? "" : "s"} to the latest template code. Old states are kept as variations.`);
 };
 let toastTimer = 0;
 function flash(msg: string, ms = 7000) {
