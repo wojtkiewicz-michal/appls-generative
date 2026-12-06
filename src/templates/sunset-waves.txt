@@ -1,0 +1,251 @@
+// Sunset soft waves · long horizontal ballpoint strokes, like a camera swept sideways over the sea at dusk (variation 2 of Sunset).
+// Intentional camera movement. No circles, no sun, no horizon line: only bands of tone and
+// colour that blend into each other.
+// Tone field (how dark each spot is; it sets both line density and pen):
+//   zones   sky (top, light), water (middle), shore (bottom, optional, tilted), with soft transitions
+//   swells  lens-shaped dark bands in the water, thick in the middle and thinning to nothing at the ends
+//   crests  thin light streaks just below some swells
+// Coverage per zone keeps lines (and so colour) in light areas: the sky is pale but full of colour.
+//   plus a base gradient (dark at the bottom by default; its angle turns or flips it) and slow noise.
+// Strokes: each follows a shared slow wave field (neighbours run together), with its own slight slope and bow, so
+// lines drift together and cross at very shallow angles. Each stroke has its own density threshold and only draws
+// where the tone is darker than it, so strokes start and end inside the bands and taper the bands naturally.
+// Colour: pens 1..k are the warm family, k+1..5 the cool family ("Colour · warm pens", set per theme). Sky and
+// shore are warm, water is cool. Shimmer: thin streaks of the other family (warm light inside the blue, blue haze in
+// the sky) and of neighbouring pens run through every area; a stroke changes pen along its length there.
+// Animation: Custom key order draws from top to bottom.
+import { sketch, param } from 'appls'
+
+type Pt = [number, number]
+
+const THEMES: { name: string; pens: string[]; warm: number }[] = [
+  { name: 'Custom', pens: ['#efe0b0', '#d9a75a', '#9fb6d6', '#4f6fa8', '#1f2c55'], warm: 2 },
+  { name: 'Soft waves', pens: ['#efdfae', '#d6a457', '#9db4d4', '#4c6ca6', '#1d2a52'], warm: 2 },
+  { name: 'Golden hour', pens: ['#f5e6b6', '#e8c074', '#c4874a', '#5873a6', '#22325b'], warm: 3 },
+  { name: 'Dusk rose', pens: ['#f3d3c3', '#df9f9c', '#9ba7cf', '#5b68a4', '#282d5a'], warm: 2 },
+  { name: 'Ink tide', pens: ['#cbdaef', '#8faad4', '#5876b4', '#2e457e', '#131b32'], warm: 0 },
+  { name: 'Pale lagoon', pens: ['#e2ebee', '#b7ccd5', '#8da9b7', '#5e7e92', '#33505e'], warm: 0 },
+]
+
+export default sketch((s) => {
+  const t0 = Date.now()
+  const B = s.bounds
+  const cx = B.x + B.w / 2, cy = B.y + B.h / 2
+
+  // ---------------------------------------------------------------- parameters
+  const tilt = param('Scene · tilt (rising to the right)', 2, { min: -15, max: 15, step: 0.1, unit: '°' })
+  const skyOn = param('Sky · on', true)
+  const skyEdge = param('Sky · lower edge (0 top, 1 bottom)', 0.32, { min: 0, max: 1, step: 0.005 })
+  const skySoft = param('Sky · transition softness', 0.1, { min: 0.002, max: 0.4, step: 0.001 })
+  const skyTone = param('Sky · tone', 0.12, { min: 0, max: 1, step: 0.005 })
+  const skyCover = param('Sky · coverage (lines even where light)', 0.4, { min: 0, max: 1, step: 0.005 })
+  const shoreOn = param('Shore · on', true)
+  const shoreTop = param('Shore · top edge (0 top, 1 bottom)', 0.9, { min: 0, max: 1, step: 0.005 })
+  const shoreTilt = param('Shore · tilt (rising to the right)', 4, { min: -20, max: 20, step: 0.1, unit: '°' })
+  const shoreSoft = param('Shore · transition softness', 0.02, { min: 0.002, max: 0.3, step: 0.001 })
+  const shoreTone = param('Shore · tone', 0.5, { min: 0, max: 1, step: 0.005 })
+  const shoreCover = param('Shore · coverage', 0.55, { min: 0, max: 1, step: 0.005 })
+  const shoreGlow = param('Shore · bright edge', 0.7, { min: 0, max: 1, step: 0.01 })
+  const waterTone = param('Water · tone', 0.45, { min: 0, max: 1, step: 0.005 })
+  const haze = param('Water · haze band at the top (dark, soft)', 0.3, { min: 0, max: 1, step: 0.01 })
+  const hazeW = param('Water · haze band width', 0.05, { min: 0.005, max: 0.3, step: 0.001 })
+  const waterCover = param('Water · coverage', 0.35, { min: 0, max: 1, step: 0.005 })
+
+  const gAngle = param('Gradient · direction to dark (90 = bottom, 270 = top)', 90, { min: 0, max: 360, step: 1, unit: '°' })
+  const gStrength = param('Gradient · strength', 0.35, { min: 0, max: 1.5, step: 0.01 })
+  const gCurve = param('Gradient · curve', 1, { min: 0.1, max: 6, step: 0.01 })
+
+  const nSwells = Math.round(param('Swells · count', 9, { min: 0, max: 60, step: 1 }))
+  const swThinMm = param('Swells · thickness, min', 3, { min: 0.5, max: 60, step: 0.5, unit: 'mm' })
+  const swThickMm = param('Swells · thickness, max', 14, { min: 0.5, max: 80, step: 0.5, unit: 'mm' })
+  const swLen = param('Swells · length (share of width)', 0.75, { min: 0.1, max: 2.5, step: 0.01 })
+  const swDark = param('Swells · darkness', 0.38, { min: 0, max: 1, step: 0.01 })
+  const swIrreg = param('Swells · irregularity', 0.6, { min: 0, max: 1, step: 0.01 })
+  const crestShare = param('Crests · share of swells with a light lip', 0.6, { min: 0, max: 1, step: 0.01 })
+  const crestLight = param('Crests · brightness', 0.55, { min: 0, max: 1, step: 0.01 })
+  const texture = param('Tone · slow variation', 0.12, { min: 0, max: 0.6, step: 0.005 })
+  const contrast = param('Tone · contrast', 1, { min: 0.2, max: 3, step: 0.01 })
+
+  const waveAmp = param('Waves · amplitude', 3, { min: 0, max: 30, step: 0.1, unit: 'mm' })
+  const waveLen = param('Waves · length', 140, { min: 10, max: 800, step: 1, unit: 'mm' })
+  const crossing = param('Strokes · crossing (slope variety)', 0.012, { min: 0, max: 0.08, step: 0.0005 })
+  const bow = param('Strokes · bow', 1.5, { min: 0, max: 15, step: 0.1, unit: 'mm' })
+
+  const count = param('Strokes · count', 2600, { min: 50, max: 30000, step: 10 })
+  const densCurve = param('Strokes · density curve (higher = lighter lights)', 1.3, { min: 0.2, max: 6, step: 0.01 })
+  const lenShare = param('Strokes · length (share of width)', 0.7, { min: 0.05, max: 1.5, step: 0.01 })
+  const lenVar = param('Strokes · length variety', 0.5, { min: 0, max: 1, step: 0.01 })
+  const fray = param('Strokes · frayed ends', 0.06, { min: 0, max: 0.3, step: 0.005 })
+  const wobble = param('Hand · wobble', 0.5, { min: 0, max: 5, step: 0.05, unit: 'mm' })
+  const tremor = param('Hand · tremor', 0.15, { min: 0, max: 2, step: 0.01, unit: 'mm' })
+
+  const themeIdx = Math.round(param('Theme · 0 Custom, 1 Soft waves, 2 Golden hour, 3 Dusk rose, 4 Ink tide, 5 Pale lagoon', 1, { min: 0, max: THEMES.length - 1, step: 1 }))
+  const theme = THEMES[Math.max(0, Math.min(THEMES.length - 1, themeIdx))]
+  const pens: string[] = []
+  for (let i = 0; i < 5; i++) pens.push(param(`Pens · ${theme.name} · ${i + 1}`, theme.pens[i]))
+  const nWarm = Math.round(param(`Colour · ${theme.name} · warm pens (from pen 1)`, theme.warm, { min: 0, max: 5, step: 1 }))
+  const penW = param('Pens · width', 0.3, { min: 0.05, max: 1.5, step: 0.01, unit: 'mm' })
+  const colourCurve = param('Colour · curve (higher keeps light pens longer)', 1, { min: 0.1, max: 6, step: 0.01 })
+  const colourMix = param('Colour · mix between neighbouring pens', 0.5, { min: 0, max: 3, step: 0.01 })
+  const reflections = param('Shimmer · warm light in the water', 0.45, { min: 0, max: 1, step: 0.01 })
+  const shimmer = param('Shimmer · other colours in every area', 0.35, { min: 0, max: 1, step: 0.01 })
+  const shimLen = param('Shimmer · streak length', 45, { min: 3, max: 400, step: 1, unit: 'mm' })
+  const shimThick = param('Shimmer · streak thickness', 1.5, { min: 0.2, max: 20, step: 0.1, unit: 'mm' })
+  const minRun = param('Shimmer · shortest colour run', 4, { min: 0, max: 40, step: 0.5, unit: 'mm' })
+
+  // ---------------------------------------------------------------- frames
+  // flow coordinate v: constant along an untilted, unwaved stroke (v = 0 at the sheet centre line)
+  const tanT = Math.tan((tilt * Math.PI) / 180)
+  const tanS = Math.tan((shoreTilt * Math.PI) / 180)
+  const disp = (x: number, v: number) => waveAmp * (s.noise(x / waveLen + 11.3, v / (waveLen * 0.7) - 4.1) + 0.4 * s.noise(x / (waveLen * 0.37) - 7.7, v / (waveLen * 0.3) + 2.9))
+  const ga = (gAngle * Math.PI) / 180, gdx = Math.cos(ga), gdy = Math.sin(ga)
+  let gMin = Infinity, gMax = -Infinity
+  for (const [x, y] of [[B.x, B.y], [B.x + B.w, B.y], [B.x, B.y + B.h], [B.x + B.w, B.y + B.h]]) {
+    const g = x * gdx + y * gdy
+    gMin = Math.min(gMin, g); gMax = Math.max(gMax, g)
+  }
+  const smooth = (a: number, b: number, x: number) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t) }
+
+  // swells, placed in the water zone (in flow space, h = 0 top .. 1 bottom)
+  const hTop = skyOn ? skyEdge : 0, hBot = shoreOn ? shoreTop : 1
+  type Swell = { h: number; x: number; half: number; th: number; a: number; bend: number; slope: number; crest: number; off: number }
+  const swells: Swell[] = []
+  for (let i = 0; i < nSwells; i++) {
+    const slot = (i + 0.5) / Math.max(1, nSwells)
+    const h = hTop + (hBot - hTop) * Math.min(1, Math.max(0, slot + (s.random() - 0.5) * swIrreg / Math.max(1, nSwells) * 2.2))
+    const th = s.random(Math.min(swThinMm, swThickMm), Math.max(swThinMm, swThickMm))
+    swells.push({
+      h, x: B.x + s.random(-0.15, 1.15) * B.w, half: (swLen * B.w * s.random(1 - 0.6 * swIrreg, 1 + 0.6 * swIrreg)) / 2, th,
+      a: swDark * s.random(1 - 0.5 * swIrreg, 1 + 0.3 * swIrreg), bend: s.gauss() * swIrreg * th * 0.8,
+      slope: s.gauss() * swIrreg * 0.012, crest: s.random() < crestShare ? crestLight * s.random(0.6, 1.2) : 0, off: s.random(0, 500),
+    })
+  }
+
+  /** Tone (0 light .. 1 dark) and warmth (0 cool .. 1 warm) at sheet x and flow v. */
+  const field = (x: number, v: number, y: number): [number, number, number, number] => {
+    const h = (v + cy - B.y) / B.h
+    const mSky = skyOn ? 1 - smooth(skyEdge - skySoft, skyEdge + skySoft, h) : 0
+    const hs = h + (tanS * (x - cx)) / B.h
+    const mShore = shoreOn ? smooth(shoreTop - shoreSoft, shoreTop + shoreSoft, hs) : 0
+    const mWater = Math.max(0, 1 - mSky - mShore)
+    let water = waterTone
+    if (skyOn && haze > 0) { const dz = (h - skyEdge - hazeW * 0.6) / hazeW; water += haze * Math.exp(-dz * dz) * (0.8 + 0.2 * s.noise(x / 120, 3.7)) }
+    for (const w of swells) {
+      const dx = (x - w.x) / w.half
+      if (dx <= -1 || dx >= 1) continue
+      const along = Math.pow(1 - dx * dx, 1.5) * (0.75 + 0.25 * s.noise(w.off + dx * 2.3, 1.7))
+      const th = w.th * (0.35 + 0.65 * (1 - dx * dx)) * (1 + 0.35 * s.noise(w.off + dx * 3.1, 5.3))
+      const dv = (v - ((w.h * B.h) + B.y - cy) - w.bend * dx * dx - w.slope * (x - w.x)) / Math.max(0.3, th)
+      water += w.a * along * Math.exp(-dv * dv)
+      if (w.crest > 0) {
+        const dc = (dv - 1.35) / 0.32
+        water -= w.crest * along * Math.exp(-dc * dc)
+      }
+    }
+    // the shore's bright edge: a thin light warm streak at its top
+    const de = (hs - shoreTop) / Math.max(0.003, shoreSoft * 0.6)
+    const edge = shoreOn ? shoreGlow * Math.exp(-de * de) : 0
+    let T = mSky * skyTone + mWater * water + mShore * shoreTone - edge * 0.6
+    const g = ((x * gdx + y * gdy) - gMin) / Math.max(1e-6, gMax - gMin)
+    T += gStrength * (Math.pow(g, gCurve) - 0.5)
+    T += texture * (s.noise(x / 220 + 50, v / 60) + 0.5 * s.noise(x / 90 - 30, v / 25))
+    T = 0.5 + (T - 0.5) * contrast
+    // warmth: sky and shore warm; warm light runs through the water in long thin streaks
+    const refl = reflections > 0 ? smooth(1 - reflections * 0.9, 1.05 - reflections * 0.6, 0.5 + 0.5 * s.noise(x / (shimLen * 1.6) + 90, v / (shimThick * 1.3))) : 0
+    const W = Math.min(1, mSky + mShore + edge + mWater * refl)
+    const cover = mSky * skyCover + mWater * waterCover + mShore * shoreCover
+    return [Math.min(1, Math.max(0, T)), W, h, cover]
+  }
+
+  // ---------------------------------------------------------------- strokes
+  const layers = pens.map((c, i) => s.layer(`Pen ${i + 1}${i < nWarm ? ' (warm)' : ' (cool)'}`, { color: c, width: penW }))
+  const inkLen = new Float64Array(5)
+  let vMin = Infinity, vMax = -Infinity
+  for (const [x, y] of [[B.x, B.y], [B.x + B.w, B.y], [B.x, B.y + B.h], [B.x + B.w, B.y + B.h]]) {
+    const v = y - cy + tanT * (x - cx)
+    vMin = Math.min(vMin, v); vMax = Math.max(vMax, v)
+  }
+  vMin -= waveAmp * 1.6 + bow; vMax += waveAmp * 1.6 + bow
+  const step = 1.2
+  const inRect = (x: number, y: number) => x >= B.x && x <= B.x + B.w && y >= B.y && y <= B.y + B.h
+  const shimOn = shimmer > 0
+  let strokes = 0, runs = 0
+
+  const penOf = (T: number, W: number, vFam: number, vTone: number, flip: boolean, shift: number): number => {
+    let warm = vFam < W
+    if (flip) warm = !warm
+    if (nWarm === 0) warm = false
+    if (nWarm === 5) warm = true
+    const n = warm ? nWarm : 5 - nWarm
+    const lv = Math.min(n - 1, Math.max(0, Math.floor(Math.pow(T, colourCurve) * n + (vTone - 0.5) * 2 * colourMix) + shift))
+    return warm ? lv : nWarm + lv
+  }
+
+  for (let k = 0; k < count; k++) {
+    const v0 = s.random(vMin, vMax)
+    const slope = s.gauss() * crossing
+    const bw = s.gauss() * bow
+    const u0 = s.random()
+    const vFam = s.random(), vTone = s.random(), shiftSign = s.random() < 0.5 ? -1 : 1, off = s.random(0, 1000)
+    const L = Math.max(5, lenShare * B.w * (1 + lenVar * s.gauss() * 0.6))
+    const xa = s.random(B.x - L * 0.5, B.x + B.w - L * 0.5), xb = xa + L
+    const d0 = disp(cx, v0)
+    // samples: position, drawn?, pen
+    const pts: Pt[] = [], pen: number[] = [], on: boolean[] = []
+    for (let x = Math.max(B.x - 2, xa); x <= Math.min(B.x + B.w + 2, xb); x += step) {
+      const dx = x - cx, q = dx / (B.w / 2)
+      const vf = v0 + slope * dx + bw * (q * q - 0.33)
+      const vLine = vf + disp(x, v0) - d0 * 0 + wobble * s.noise(off + x / 60, 3.3) + tremor * s.noise(off + x / 2.5, 9.1)
+      const y = cy + vLine - tanT * dx
+      const [T, W, , cover] = field(x, vf, y)
+      const thr = u0 + fray * s.noise(off + x / 25, 17.7)
+      const draw = inRect(x, y) && cover + (1 - cover) * Math.pow(T, densCurve) > thr
+      let flip = false, shift = 0
+      if (shimOn) {
+        const f1 = s.noise(x / shimLen + off * 0.001 + 200, vf / shimThick)
+        const f2 = s.noise(x / (shimLen * 0.7) - 300, vf / (shimThick * 0.8) + 40)
+        flip = f1 > 1 - shimmer * 0.9
+        shift = f2 > 1 - shimmer * 1.1 ? shiftSign : 0
+      }
+      pts.push([x, y]); on.push(draw); pen.push(draw ? penOf(T, W, vFam, vTone, flip, shift) : -1)
+    }
+    // runs of the same pen inside each drawn stretch; short runs take the pen of a longer neighbour
+    let i = 0, any = false
+    while (i < pts.length) {
+      if (!on[i]) { i++; continue }
+      let j = i
+      while (j + 1 < pts.length && on[j + 1]) j++
+      // [i, j] is one drawn stretch
+      const segs: { p: number; a: number; b: number }[] = []
+      let a = i
+      for (let m = i + 1; m <= j + 1; m++) if (m > j || pen[m] !== pen[a]) { segs.push({ p: pen[a], a, b: m - 1 }); a = m }
+      const minSteps = Math.ceil(minRun / step)
+      for (let pass = 0; pass < 3 && segs.length > 1; pass++) {
+        for (let m = 0; m < segs.length; m++) {
+          const sg = segs[m]
+          if (sg.b - sg.a + 1 >= minSteps) continue
+          const left = m > 0 ? segs[m - 1] : null, right = m < segs.length - 1 ? segs[m + 1] : null
+          const tgt = !left ? right! : !right ? left : (left.b - left.a >= right.b - right.a ? left : right)
+          sg.p = tgt.p
+        }
+        for (let m = segs.length - 1; m > 0; m--) if (segs[m].p === segs[m - 1].p) { segs[m - 1].b = segs[m].b; segs.splice(m, 1) }
+      }
+      for (const sg of segs) {
+        const path = pts.slice(sg.a, Math.min(j, sg.b + 1) + 1) // share the joint point so colour runs meet
+        if (path.length < 2) continue
+        let len = 0
+        for (let m = 1; m < path.length; m++) len += Math.hypot(path[m][0] - path[m - 1][0], path[m][1] - path[m - 1][1])
+        if (len < 0.8) continue
+        inkLen[sg.p] += len
+        layers[sg.p].add(path, { key: (path[0][1] - B.y) / B.h })
+        runs++; any = true
+      }
+      i = j + 1
+    }
+    if (any) strokes++
+  }
+
+  const total = inkLen.reduce((a, b) => a + b, 0)
+  s.log(`${strokes} strokes in ${runs} colour runs · ${swells.length} swells · theme ${theme.name}, ${nWarm} warm pens`)
+  s.log(`ink: ${(total / 1000).toFixed(1)} m in all (about ${(total / 50 / 3600).toFixed(1)} h at 50 mm/s) · ` + Array.from(inkLen).map((L, i) => `pen ${i + 1} ${(L / 1000).toFixed(1)} m`).join(', ') + ` · ${Date.now() - t0} ms`)
+})
