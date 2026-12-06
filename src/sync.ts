@@ -122,7 +122,14 @@ export async function pushProject(c: SyncConfig, p: Project): Promise<void> {
   }
   for (let attempt = 0; attempt < 2; attempt++) {
     const head = await headTree(c);
-    const remote = await api<{ tree: { path: string; type: string }[] }>(c, `/git/trees/${head.treeSha}?recursive=1`);
+    const remote = await api<{ tree: { path: string; type: string; sha: string }[] }>(c, `/git/trees/${head.treeSha}?recursive=1`);
+    // has this project changed on GitHub since this device last synced it? then don't overwrite it
+    const prev = p.sync?.renameFrom ?? p.sync?.path;
+    if (prev && p.sync?.jsonSha) {
+      const at = (n: string) => remote.tree.find((e) => e.path === `projects/${prev}/${n}`)?.sha;
+      const rj = at("project.json"), rc = at("sketch.ts");
+      if ((rj && rj !== p.sync.jsonSha && rj !== jsonSha) || (rc && rc !== p.sync.codeSha && rc !== codeSha)) throw new SyncConflict(p.name);
+    }
     const old = p.sync?.renameFrom && p.sync.renameFrom !== folder ? `projects/${p.sync.renameFrom}/` : null;
     const deletions = remote.tree
       .filter((e) => e.type === "blob" && (
@@ -145,6 +152,11 @@ export async function pushProject(c: SyncConfig, p: Project): Promise<void> {
       if (attempt) throw e; // someone else committed meanwhile: retry once on the new head
     }
   }
+}
+
+/** The project changed on GitHub (another device) since this device last synced it. */
+export class SyncConflict extends Error {
+  constructor(name: string) { super(`${name} changed on another device`); this.name = "SyncConflict"; }
 }
 
 export interface PullResult {
@@ -186,7 +198,10 @@ export async function pullAll(c: SyncConfig): Promise<PullResult> {
   const text = async (sha: string) => dec.decode(unb64((await api<{ content: string }>(c, `/git/blobs/${sha}`)).content));
   for (const [folder, f] of folders) {
     if (!f.json || !f.code) continue;
-    let mine = local.find((p) => p.sync?.path === folder);
+    // folder this device renamed away from: skip unless the other device changed it meanwhile (then keep both)
+    const renamedHere = local.find((p) => p.sync?.renameFrom === folder);
+    if (renamedHere && renamedHere.sync?.jsonSha === f.json && renamedHere.sync?.codeSha === f.code) continue;
+    let mine = renamedHere ?? local.find((p) => p.sync?.path === folder);
     if (mine && !mine.sync?.dirty) await syncAssets(c, mine.id, f.assets ?? []);
     if (mine && mine.sync?.jsonSha === f.json && mine.sync?.codeSha === f.code) continue;
     const remote = JSON.parse(await text(f.json)) as Project;
@@ -216,7 +231,9 @@ export async function pullAll(c: SyncConfig): Promise<PullResult> {
       res.updated++;
     } else {
       const copyId = crypto.randomUUID();
-      await store.put({ ...remote, id: copyId, name: `${remote.name} (from GitHub)`, sync: undefined });
+      await store.put({ ...remote, id: copyId, name: `${remote.name} (other version)`, sync: undefined });
+      // the other version is now kept as a copy, so this device's version may replace it on GitHub
+      await store.put({ ...mine, sync: { ...mine.sync!, jsonSha: f.json, codeSha: f.code } });
       await syncAssets(c, copyId, f.assets ?? []);
       res.conflicts++;
     }

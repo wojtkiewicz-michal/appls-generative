@@ -10,7 +10,7 @@ import { buildTimeline, type Timeline } from "./anim/timeline";
 import { drawMotionFrame, motionScore, motionView } from "./anim/motion";
 import type { AssetPayload } from "./assets";
 import { renderScore } from "./audio/score";
-import { getConfig, pullAll, pushProject } from "./sync";
+import { getConfig, pullAll, pushProject, SyncConflict } from "./sync";
 import { addFiles, guideBitmap, kindOf, payloadFor } from "./assets";
 import { assetStore } from "./store";
 import type { AssetRec } from "./model";
@@ -917,28 +917,13 @@ async function saveNow() {
 }
 
 let pushTimer = 0;
+/** After an edit: sync a few seconds after typing stops. */
 function schedulePush() {
-  const cfg = getConfig();
-  if (!cfg) return;
+  if (!getConfig()) return;
   clearTimeout(pushTimer);
-  pushTimer = window.setTimeout(async () => {
-    if (!navigator.onLine) {
-      statusEl.textContent = "Saved · will sync when online";
-      return;
-    }
-    try {
-      statusEl.textContent = "Syncing…";
-      const p = project;
-      await pushProject(cfg, p);
-      await store.put(p);
-      statusEl.textContent = "Saved · synced to GitHub";
-    } catch (e) {
-      statusEl.textContent = "Saved · sync failed";
-      console.warn(e);
-    }
-  }, 6000);
+  if (!navigator.onLine) { statusEl.textContent = "Saved · will sync when online"; return; }
+  pushTimer = window.setTimeout(() => autoSync(), 6000);
 }
-
 let pushAllTimer = 0;
 function schedulePushAll() {
   const cfg = getConfig();
@@ -951,26 +936,72 @@ async function pushDirty() {
   const cfg = getConfig();
   if (!cfg || !navigator.onLine) return;
   for (const p of await store.list()) {
-    if (p.id === project.id || !(p.sync?.dirty || p.sync?.renameFrom)) continue;
+    // anything changed, renamed, or never uploaded (incl. copies kept after a clash)
+    if (p.id === project.id || !(p.sync?.dirty || p.sync?.renameFrom || !p.sync?.path)) continue;
     await pushProject(cfg, p);
     await store.put(p);
   }
 }
 
-export async function syncNow(): Promise<string> {
+// Every sync pulls first, then pushes: a change made on the other device is never overwritten.
+// If both devices changed the same project, both versions are kept (the remote one as a copy).
+let syncing: Promise<string> | null = null;
+let lastSyncAt = 0;
+export function syncNow(): Promise<string> {
+  if (!syncing) syncing = doSync().finally(() => (syncing = null));
+  return syncing;
+}
+async function doSync(): Promise<string> {
   const cfg = getConfig();
   if (!cfg) return "GitHub sync is not set up";
+  if (!navigator.onLine) return "Offline · will sync when online";
+  if (savePending) await saveNow();
+  clearTimeout(pushTimer);
   const r = await pullAll(cfg);
-  await loadAssets();
-  await run();
   const fresh = await store.get(project.id);
-  if (fresh && fresh.sync?.codeSha !== project.sync?.codeSha && !project.sync?.dirty) await loadProject(fresh);
-  if (project.sync?.dirty || !project.sync?.path) {
-    await pushProject(cfg, project);
-    await store.put(project);
+  const remoteChangedOpen = !!fresh && (fresh.sync?.codeSha !== project.sync?.codeSha || fresh.sync?.jsonSha !== project.sync?.jsonSha);
+  if (remoteChangedOpen && !savePending && !project.sync?.dirty) await loadProject(fresh!, true);
+  await adoptRemoteShas();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (project.sync?.dirty || !project.sync?.path) {
+        await pushProject(cfg, project);
+        await store.put(project);
+      }
+      await pushDirty();
+      break;
+    } catch (e) {
+      // the other device pushed in the same moment: pull again (keeps its version as a copy), then push
+      if (!(e instanceof SyncConflict) || attempt > 1) throw e;
+      const r2 = await pullAll(cfg);
+      r.added += r2.added; r.updated += r2.updated; r.conflicts += r2.conflicts;
+      await adoptRemoteShas();
+    }
   }
-  await pushDirty();
-  return `Synced · ${r.added} new, ${r.updated} updated${r.conflicts ? `, ${r.conflicts} kept as copies` : ""}`;
+  lastSyncAt = Date.now();
+  if (mode === "gallery" && (r.added || r.updated || r.conflicts)) showGallery();
+  const t = new Date(lastSyncAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const extra = r.added || r.updated || r.conflicts ? ` · ${r.added} new, ${r.updated} updated${r.conflicts ? `, ${r.conflicts} kept as copies` : ""}` : "";
+  return `Synced ${t}${extra}`;
+}
+/** After a clash the open project's record was updated in storage; keep the in-memory copy in step. */
+async function adoptRemoteShas() {
+  const f = await store.get(project.id);
+  if (f?.sync && project.sync?.dirty) project.sync = { ...project.sync, jsonSha: f.sync.jsonSha, codeSha: f.sync.codeSha };
+}
+/** Background sync: quiet unless something goes wrong. Skipped while playing or a sheet (export, new project) is open. */
+async function autoSync(force = false) {
+  if (!getConfig() || !navigator.onLine) return;
+  if (!force && (playing || document.querySelector(".sheet"))) { schedulePush(); return; }
+  try {
+    statusEl.textContent = "Syncing…";
+    statusEl.textContent = `Saved · ${await syncNow()}`;
+    statusEl.title = "";
+  } catch (e) {
+    statusEl.textContent = "Saved · sync failed";
+    statusEl.title = String((e as Error)?.message ?? e);
+    console.warn(e);
+  }
 }
 
 function makeThumb(): string | undefined {
@@ -1160,7 +1191,12 @@ window.addEventListener("drop", (e) => {
 // ------------------------------------------------------------------ boot
 (async () => {
   requestPersistence();
-  const all = await store.list();
+  let all = await store.list();
+  // a new device with sync set up: fetch the projects first instead of creating a starter project
+  const cfg0 = getConfig();
+  if (!all.length && cfg0 && navigator.onLine) {
+    try { await pullAll(cfg0); all = (await store.list()).sort((a, b) => b.updated - a.updated); } catch (e) { console.warn(e); }
+  }
   let p = all.find((q) => q.id === localStorage.getItem("appls.current")) ?? all[0];
   if (!p) {
     const [w, hh] = FORMATS.A1;
@@ -1170,8 +1206,14 @@ window.addEventListener("drop", (e) => {
   }
   await loadProject(p);
   setMode(mode);
-  if (getConfig() && navigator.onLine) syncNow().then((m) => (statusEl.textContent = m)).catch(() => (statusEl.textContent = "Saved · sync failed"));
-  window.addEventListener("online", () => { statusEl.textContent = "Saved · online"; schedulePush(); });
+  autoSync(true);
+  // keep devices aligned: on return to the app, on reconnect, and every 90 s while open
+  window.addEventListener("online", () => autoSync());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") { if (Date.now() - lastSyncAt > 15000) autoSync(); }
+    else if (getConfig() && navigator.onLine && (savePending || project.sync?.dirty)) syncNow().catch((e) => console.warn(e)); // push before iPad suspends the app
+  });
+  window.setInterval(() => { if (document.visibilityState === "visible" && Date.now() - lastSyncAt > 80000) autoSync(); }, 90000);
   window.addEventListener("offline", () => (statusEl.textContent = "Saved · offline"));
   if ("serviceWorker" in navigator && import.meta.env.PROD) navigator.serviceWorker.register("./sw.js").catch(() => {});
 })();
