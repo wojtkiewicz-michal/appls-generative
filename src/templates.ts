@@ -3,6 +3,7 @@ import komorebi from "./templates/komorebi.txt?raw";
 import scribblePen from "./templates/scribble-pen.txt?raw";
 import crackedStrata from "./templates/cracked-strata.txt?raw";
 import murmuration from "./templates/murmuration.txt?raw";
+import sunset from "./templates/sunset.txt?raw";
 
 export const TEMPLATES: Record<string, string> = {
   "Flow field": `// Flow field · evenly spaced streamlines, two pens
@@ -147,4 +148,14 @@ export default sketch((s) => {
   "Cracked strata": crackedStrata,
   "Murmuration": murmuration,
   "Komorebi (motion)": komorebi,
+  "Sunset": sunset,
 };
+
+/** Finished artworks (the rest are starting points). */
+export const ARTWORKS = ["Scribble pen (image)", "Cracked strata", "Murmuration", "Komorebi (motion)", "Sunset"];
+
+/** First comment line of a template, as a one-line description. */
+export function templateNote(name: string): string {
+  const first = (TEMPLATES[name] ?? "").split("\n").find((l) => l.startsWith("//"));
+  return first ? first.replace(/^\/\/\s*/, "").replace(/^[^·]*·\s*/, "") : "";
+}

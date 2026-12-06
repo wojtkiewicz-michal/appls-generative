@@ -52,7 +52,7 @@ export default sketch({ layers: { Ink: { color: '#1c1b19', width: 0.3 } } }, (s)
 
 ## Artwork templates
 
-New project offers the starters (Flow field, Grid and hatch, Rings, Image: flow lines, SVG, data and text, Blank) and the artworks: Scribble pen (image) (add an image in Assets), Cracked strata, Murmuration, Komorebi (motion).
+New project: pick the template from the Start from dropdown (Blank is preselected). Starting points: Flow field, Grid and hatch, Rings, Image: flow lines, SVG, data and text. Artworks: Scribble pen (image) (add an image in Assets), Cracked strata, Murmuration, Komorebi (motion), Sunset. Paper: five presets or your own colour (colour picker or hex value).
 
 ## GitHub sync: one-time set-up
 

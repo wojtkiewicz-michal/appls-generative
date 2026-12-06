@@ -1,0 +1,246 @@
+// Sunset · hand-drawn ballpoint circles around an empty sun.
+// Hundreds of loose circles (each 1 to 1.5 turns, slightly oval, wobbling, drifting off-centre as a hand would draw
+// them) wrap around a disc of clean paper. Lines are sparse and light near the sun and build up in density and
+// colour towards the edges, so the sun is the brightest spot on the sheet.
+// Five pens, ordered from the one used next to the sun to the one used furthest away. Themes are presets: pick one
+// with "Theme", then edit its five colours (each theme keeps its own edits). Theme 0 is your own set.
+// Smooth gradients: raise the circle count, lower "build-up", widen "Colour · mix" and lengthen "Colour · reach".
+// Horizon (optional, always horizontal): a band of clean paper across the sheet. Every line breaks at it.
+//   Above: the sky circles. Below: water, drawn with its own circles, which can be shifted, scattered, stretched
+//   sideways (flatter, more horizontal strokes), squashed and rippled by gentle waves.
+//   "Sun · sets behind the horizon": the water below has no clean disc, so the sun sinks behind the horizon (move it
+//   below the horizon line to make it disappear). Off: the clean disc carries on below, as a reflection.
+// "Horizon · white pen layer" adds the band as its own layer of filling strokes, for a white gel pen on toned paper.
+// Animation: Custom key order draws from the sun outwards.
+import { sketch, param } from 'appls'
+
+type Pt = [number, number]
+
+const THEMES: { name: string; pens: string[] }[] = [
+  { name: 'Custom', pens: ['#f4c9a6', '#eea48c', '#de7f86', '#b75e7e', '#6f3a5c'] },
+  { name: 'Peach dusk', pens: ['#f8d9b4', '#f4b88c', '#ec9474', '#d96f78', '#a24f73'] },
+  { name: 'Rose blush', pens: ['#f8d6da', '#f1aebd', '#e3859f', '#c55f86', '#87406b'] },
+  { name: 'Apricot haze', pens: ['#fbe4c0', '#f8c895', '#f3a774', '#ea8565', '#c9605e'] },
+  { name: 'Coral ember', pens: ['#fbd8a2', '#f8ae6a', '#f1834f', '#dc5747', '#9e2f3d'] },
+  { name: 'Pastel', pens: ['#fbe7cf', '#f8d0bb', '#f2b6bd', '#e29bb5', '#bf80aa'] },
+  { name: 'Blue hour', pens: ['#d4e3f6', '#88aadc', '#4462b4', '#243672', '#11151f'] },
+]
+
+export default sketch((s) => {
+  const t0 = Date.now()
+  const B = s.bounds
+
+  // ---------------------------------------------------------------- parameters
+  const sunX = param('Sun · position across (0 left, 1 right)', 0.5, { min: -0.2, max: 1.2, step: 0.005 })
+  const sunY = param('Sun · position down (0 top, 1 bottom)', 0.42, { min: -0.2, max: 1.2, step: 0.005 })
+  const R = param('Sun · radius', 50, { min: 2, max: 400, step: 0.5, unit: 'mm' })
+  const sunEdge = param('Sun · edge softness', 6, { min: 0, max: 80, step: 0.5, unit: 'mm' })
+  const sets = param('Sun · sets behind the horizon', true)
+
+  const count = param('Lines · circles (sky)', 900, { min: 20, max: 12000, step: 10 })
+  const buildUp = param('Lines · build-up away from the sun', 1.6, { min: 0, max: 8, step: 0.01 })
+  const nearSun = param('Lines · density next to the sun', 0.06, { min: 0, max: 3, step: 0.005 })
+  const offCentre = param('Lines · off-centre (weave)', 0.55, { min: 0, max: 1, step: 0.01 })
+
+  const turnsMin = param('Hand · turns per circle, min', 1.05, { min: 0.3, max: 4, step: 0.01 })
+  const turnsMax = param('Hand · turns per circle, max', 1.45, { min: 0.3, max: 4, step: 0.01 })
+  const oval = param('Hand · oval', 0.06, { min: 0, max: 0.4, step: 0.005 })
+  const wobble = param('Hand · wobble', 0.02, { min: 0, max: 0.15, step: 0.001 })
+  const spiral = param('Hand · spiral drift per circle', 0.025, { min: 0, max: 0.2, step: 0.001 })
+  const tremor = param('Hand · tremor', 0.25, { min: 0, max: 3, step: 0.01, unit: 'mm' })
+  const clockwise = param('Hand · share drawn clockwise', 0.2, { min: 0, max: 1, step: 0.01 })
+
+  const themeIdx = Math.round(param('Theme · 0 Custom, 1 Peach dusk, 2 Rose blush, 3 Apricot haze, 4 Coral ember, 5 Pastel, 6 Blue hour', 1, { min: 0, max: THEMES.length - 1, step: 1 }))
+  const theme = THEMES[Math.max(0, Math.min(THEMES.length - 1, themeIdx))]
+  const nPens = Math.round(param('Pens · in use (1 to 5)', 5, { min: 1, max: 5, step: 1 }))
+  const pens: string[] = []
+  for (let i = 0; i < 5; i++) {
+    const label = i === 0 ? 'next to the sun' : i === 4 ? 'furthest out' : 'mid'
+    const c = param(`Pens · ${theme.name} · ${i + 1} (${label})`, theme.pens[i])
+    if (i < nPens) pens.push(c)
+  }
+  const penW = param('Pens · width', 0.35, { min: 0.05, max: 1.5, step: 0.01, unit: 'mm' })
+  const colourStart = param('Colour · start (share of the distance before pen 2 appears)', 0, { min: 0, max: 0.9, step: 0.005 })
+  const colourReach = param('Colour · reach (where the strongest pen arrives)', 0.8, { min: 0.05, max: 4, step: 0.01 })
+  const colourCurve = param('Colour · curve (higher keeps light pens longer)', 1.2, { min: 0.05, max: 8, step: 0.01 })
+  const colourMix = param('Colour · mix between neighbouring pens', 0.35, { min: 0, max: 4, step: 0.01 })
+
+  const hOn = param('Horizon · on', false)
+  const hY = param('Horizon · position down (0 top, 1 bottom)', 0.62, { min: 0, max: 1, step: 0.005 })
+  const hThick = param('Horizon · thickness (white line)', 2, { min: 0, max: 30, step: 0.1, unit: 'mm' })
+  const hPen = param('Horizon · white pen layer (toned paper)', false)
+  const hPenColour = param('Horizon · white pen colour', '#ffffff')
+  const wShiftX = param('Water · shift sideways', 6, { min: -100, max: 100, step: 0.5, unit: 'mm' })
+  const wShiftY = param('Water · shift down', 0, { min: -60, max: 60, step: 0.5, unit: 'mm' })
+  const wScatter = param('Water · scatter per line', 2, { min: 0, max: 30, step: 0.1, unit: 'mm' })
+  const wStretch = param('Water · stretch sideways (1 = none)', 1.6, { min: 0.5, max: 8, step: 0.01 })
+  const wSquash = param('Water · squash down (1 = none)', 0.8, { min: 0.1, max: 2, step: 0.01 })
+  const wDensity = param('Water · line density (1 = matches the sky)', 1, { min: 0.1, max: 4, step: 0.01 })
+  const wWaves = param('Water · waves', 0.6, { min: 0, max: 6, step: 0.05, unit: 'mm' })
+  const wWaveLen = param('Water · wave length', 25, { min: 3, max: 200, step: 0.5, unit: 'mm' })
+
+  // ---------------------------------------------------------------- geometry
+  const sx = B.x + sunX * B.w, sy = B.y + sunY * B.h
+  const hy = B.y + hY * B.h
+  const cornersOf = (y0: number, y1: number): Pt[] => [[B.x, y0], [B.x + B.w, y0], [B.x, y1], [B.x + B.w, y1]]
+  const farFrom = (pts: Pt[]) => pts.reduce((m, [x, y]) => Math.max(m, Math.hypot(x - sx, y - sy)), 0)
+
+  const skyCorners = hOn ? cornersOf(B.y, Math.max(B.y, hy)) : cornersOf(B.y, B.y + B.h)
+  const rTopSky = farFrom(skyCorners) + 2
+  const rColour = R + Math.max(1, (farFrom(cornersOf(B.y, B.y + B.h)) - R) * colourReach)
+
+  // water: a point (x, y) of the unmoved circles lands at (sx + (x - sx)·stretch + shift, hy + (y - hy)·squash + shift)
+  const toWater = (p: Pt, jx: number, jy: number): Pt => {
+    let x = sx + (p[0] - sx) * wStretch + wShiftX + jx
+    let y = hy + (p[1] - hy) * wSquash + wShiftY + jy
+    if (wWaves > 0) {
+      const depth = Math.min(1, Math.max(0, (y - hy) / Math.max(1, B.y + B.h - hy)))
+      y += wWaves * (0.35 + 0.65 * depth) * s.noise(x / wWaveLen + 300, (y - hy) / (wWaveLen * 0.22))
+    }
+    return [x, y]
+  }
+  const fromWater = (p: Pt): Pt => [sx + (p[0] - sx - wShiftX) / wStretch, hy + (p[1] - hy - wShiftY) / wSquash]
+  const rTopWater = hOn ? farFrom(cornersOf(Math.min(hy, B.y + B.h), B.y + B.h).map(fromWater)) + (wScatter * 3 + wWaves) / Math.min(wStretch, wSquash, 1) + 2 : 0
+
+  // radius distribution: density of lines at distance ρ from the sun follows nearSun + ((ρ − reach)/(rTop − reach))^buildUp
+  const NT = 1024
+  const cdf = new Float64Array(NT + 1)
+  for (let i = 1; i <= NT; i++) cdf[i] = cdf[i - 1] + nearSun + Math.pow((i - 0.5) / NT, buildUp)
+  for (let i = 1; i <= NT; i++) cdf[i] /= cdf[NT]
+  const sampleU = (q: number) => {
+    let lo = 0, hi = NT
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cdf[m] < q) lo = m; else hi = m }
+    return (lo + (q - cdf[lo]) / Math.max(1e-12, cdf[hi] - cdf[lo])) / NT
+  }
+
+  // signed "inside" functions (positive inside), linear along each segment so crossings interpolate exactly
+  const inRect = (p: Pt) => Math.min(p[0] - B.x, B.x + B.w - p[0], p[1] - B.y, B.y + B.h - p[1])
+  const skyIn = (p: Pt) => Math.min(inRect(p), hOn ? hy - hThick / 2 - p[1] : Infinity)
+  const waterIn = (p: Pt) => Math.min(inRect(p), p[1] - hy - hThick / 2)
+  const clip = (path: Pt[], f: (p: Pt) => number): Pt[][] => {
+    const out: Pt[][] = []
+    let cur: Pt[] | null = null
+    let pv = f(path[0])
+    if (pv >= 0) cur = [path[0]]
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1], b = path[i], v = f(b)
+      if ((pv >= 0) !== (v >= 0)) {
+        const t = pv / (pv - v)
+        const c: Pt = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+        if (cur) { cur.push(c); if (cur.length > 1) out.push(cur); cur = null }
+        else cur = [c]
+      }
+      if (v >= 0 && cur) cur.push(b)
+      pv = v
+    }
+    if (cur && cur.length > 1) out.push(cur)
+    return out
+  }
+
+  const layers = pens.map((c, i) => s.layer(nPens === 1 ? 'Ink' : `Pen ${i + 1} (${i === 0 ? 'next to the sun' : i === nPens - 1 ? 'furthest out' : 'mid'})`, { color: c, width: penW }))
+  const inkLen = new Float64Array(nPens)
+  const addPath = (pen: number, p: Pt[], key: number) => {
+    let L = 0
+    for (let i = 1; i < p.length; i++) L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1])
+    if (L < 0.3) return
+    inkLen[pen] += L
+    layers[pen].add(p, { key })
+  }
+
+  // ---------------------------------------------------------------- one hand-drawn circle around the sun
+  const tMin = Math.min(turnsMin, turnsMax), tMax = Math.max(turnsMin, turnsMax)
+  const colourSpan = rColour - R
+  const penFor = (rIn: number, scale = 1) => {
+    const r = R + (rIn - R) * scale
+    const tc = Math.min(1, Math.max(0, (r - R - colourStart * colourSpan) / Math.max(1e-6, (1 - colourStart) * colourSpan)))
+    return Math.min(nPens - 1, Math.max(0, Math.floor(Math.pow(tc, colourCurve) * nPens + s.gauss() * colourMix)))
+  }
+  let pushed = 0
+  const circle = (clear: number, rTop: number): { path: Pt[]; r: number } => {
+    const reach = clear + sunEdge * Math.pow(s.random(), 1.5) // how close this circle may come to the sun
+    const r = Math.max(0.5, reach + sampleU(s.random()) * (rTop - reach))
+    const turns = s.random(tMin, tMax)
+    const dir = s.random() < clockwise ? -1 : 1
+    const a0 = s.random(0, Math.PI * 2)
+    const asp = 1 + s.random(-oval, oval)
+    const rot = s.random(0, Math.PI)
+    const cr = Math.cos(rot), sr = Math.sin(rot)
+    const drift = spiral * s.random(-1, 1)
+    const nOff = s.random(0, 1000)
+    const cdx = s.gauss() * 0.01 * r, cdy = s.gauss() * 0.01 * r // the hand drifts a little while drawing
+    const dA = Math.min(0.012, 0.7 / r)
+    const steps = Math.max(16, Math.ceil((turns * Math.PI * 2) / dA))
+    const rel: Pt[] = new Array(steps + 1)
+    for (let i = 0; i <= steps; i++) {
+      const q = i / steps
+      const th = a0 + dir * q * turns * Math.PI * 2
+      const ca = Math.cos(th - a0), sa = Math.sin(th - a0)
+      const wob = wobble * (s.noise(nOff + ca * 0.9, sa * 0.9 + q * 0.6) + 0.35 * s.noise(nOff + 50 + ca * 3, sa * 3))
+      const rr = r * (1 + drift * (q - 0.5) + wob) + tremor * s.noise(nOff + 200 + q * turns * r * 0.15, 7.3)
+      const ex = rr * asp * Math.cos(th), ey = (rr / asp) * Math.sin(th)
+      rel[i] = [ex * cr - ey * sr + cdx * q, ex * sr + ey * cr + cdy * q]
+    }
+    // centre offset, limited so the circle never enters the clear disc
+    let minRel = Infinity
+    for (const [x, y] of rel) minRel = Math.min(minRel, Math.hypot(x, y))
+    const phi = s.random(0, Math.PI * 2)
+    let d = offCentre * Math.max(0, minRel - reach) * Math.sqrt(s.random())
+    if (clear <= 0) d = offCentre * r * 0.5 * Math.sqrt(s.random()) // nothing to clear: free weave
+    let cx = sx, cy = sy, minD = Infinity
+    for (let it = 0; it < 8; it++) {
+      cx = sx + d * Math.cos(phi); cy = sy + d * Math.sin(phi)
+      if (clear <= 0) { minD = Infinity; break }
+      minD = Infinity
+      for (const [x, y] of rel) minD = Math.min(minD, Math.hypot(cx + x - sx, cy + y - sy))
+      if (minD >= reach) break
+      d *= it < 6 ? 0.5 : 0
+    }
+    const grow = minD < reach ? reach / Math.max(1e-6, minD) : 1
+    if (grow > 1) pushed++
+    return { path: rel.map(([x, y]) => [sx + (cx - sx) * grow + x * grow, sy + (cy - sy) * grow + y * grow] as Pt), r }
+  }
+
+  // ---------------------------------------------------------------- sky
+  let skyN = 0, waterN = 0
+  const skyOn = !hOn || hy - hThick / 2 > B.y
+  if (skyOn) for (let k = 0; k < count; k++) {
+    const { path, r } = circle(R, rTopSky)
+    let any = false
+    for (const seg of clip(path, skyIn)) { addPath(penFor(r), seg, (r - R) / (rTopSky - R)); any = true }
+    if (any) skyN++
+  }
+
+  // ---------------------------------------------------------------- water
+  // its own circles. Stretch spreads their ink sideways and squash packs it down, so the count follows
+  // stretch × squash to keep the water as dense as the sky; colour follows the distance as seen on the sheet.
+  // its own circles; stretched sideways they spread their ink, so their count grows with the stretch
+  if (hOn && hy + hThick / 2 < B.y + B.h) {
+    const nW = Math.min(60000, Math.round(count * wDensity * wStretch * wSquash))
+    const clearW = sets ? 0 : R
+    for (let k = 0; k < nW; k++) {
+      const { path, r } = circle(clearW, rTopWater)
+      const jx = s.gauss() * wScatter, jy = s.gauss() * wScatter * 0.5
+      const moved = path.map((p) => toWater(p, jx, jy))
+      const pen = penFor(r, wSquash)
+      let any = false
+      for (const seg of clip(moved, waterIn)) { addPath(pen, seg, (r - R) / (rTopWater - R)); any = true }
+      if (any) waterN++
+    }
+  }
+
+  // ---------------------------------------------------------------- horizon as its own pen layer (optional)
+  if (hOn && hPen && hThick > 0) {
+    const L = s.layer('Horizon (white pen)', { color: hPenColour, width: penW })
+    const rows = Math.max(1, Math.ceil(hThick / (penW * 0.85)))
+    for (let i = 0; i < rows; i++) {
+      const y = rows === 1 ? hy : hy - hThick / 2 + penW / 2 + ((hThick - penW) * i) / (rows - 1)
+      if (y < B.y || y > B.y + B.h) continue
+      const seg: Pt[] = [[B.x, y], [B.x + B.w, y]]
+      L.add(i % 2 ? seg.reverse() : seg, { key: 1 })
+    }
+  }
+
+  const total = inkLen.reduce((a, b) => a + b, 0)
+  s.log(`sky ${skyN} circles${hOn ? `, water ${waterN} circles` : ''} on the sheet · sun radius ${R} mm · theme ${theme.name}${pushed ? ` · ${pushed} circles enlarged to clear the sun` : ''}`)
+  s.log(`ink: ${(total / 1000).toFixed(1)} m in all (about ${(total / 50 / 3600).toFixed(1)} h at 50 mm/s) · ` + Array.from(inkLen).map((L, i) => `pen ${i + 1} ${(L / 1000).toFixed(1)} m`).join(', ') + ` · ${Date.now() - t0} ms`)
+})

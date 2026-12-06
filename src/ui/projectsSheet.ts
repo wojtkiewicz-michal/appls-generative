@@ -1,7 +1,7 @@
 import { FORMATS, type Project } from "../model";
 import { newProject } from "../project";
 import { getConfig, setConfig, testConfig } from "../sync";
-import { TEMPLATES } from "../templates";
+import { ARTWORKS, TEMPLATES, templateNote } from "../templates";
 import { chips, h, overlay } from "./dom";
 
 const PAPERS: [string, string][] = [
@@ -21,7 +21,7 @@ export function openNewProject(o: { create: (p: Project) => Promise<void> }) {
   let format = "A1";
   let landscape = false;
   let paper = PAPERS[0][1];
-  let template = "Flow field";
+  let template = "Blank";
   const name = h("input", { class: "field", value: "Untitled", style: "width:100%" }) as HTMLInputElement;
   const wIn = h("input", { class: "field mono", inputmode: "decimal", style: "width:80px;font-size:12px" }) as HTMLInputElement;
   const hIn = h("input", { class: "field mono", inputmode: "decimal", style: "width:80px;font-size:12px" }) as HTMLInputElement;
@@ -35,18 +35,54 @@ export function openNewProject(o: { create: (p: Project) => Promise<void> }) {
   };
   setSize();
   wIn.oninput = hIn.oninput = () => (format = "Custom");
-  const paperRow = h("div", { style: "display:flex;gap:10px;align-items:center" });
+  const paperRow = h("div", { style: "display:flex;gap:10px;align-items:center;flex-wrap:wrap" });
+  const ring = (on: boolean) => (on ? "2px solid #141414;outline:1px solid #ECE9E3;outline-offset:1px" : "1px solid #444");
+  // your own colour: a picker (system colour wheel on iPad and PC) and an editable hex value
+  const picker = h("input", { type: "color", "aria-label": "Choose your own paper colour", class: "swatchpick" }) as HTMLInputElement;
+  const hex = h("input", { class: "field mono", "aria-label": "Paper colour (hex)", spellcheck: "false", style: "width:92px;font-size:12px;margin-left:auto" }) as HTMLInputElement;
+  picker.oninput = () => { paper = picker.value.toUpperCase(); drawPapers(); };
+  hex.onchange = () => {
+    let v = hex.value.trim();
+    if (!v.startsWith("#")) v = "#" + v;
+    if (/^#[0-9a-f]{3}$/i.test(v)) v = "#" + [...v.slice(1)].map((c) => c + c).join("");
+    if (/^#[0-9a-f]{6}$/i.test(v)) paper = v.toUpperCase();
+    drawPapers();
+  };
   const drawPapers = () => {
+    const preset = PAPERS.some(([, c]) => c.toUpperCase() === paper.toUpperCase());
+    picker.value = /^#[0-9a-f]{6}$/i.test(paper) ? paper.toLowerCase() : "#f2eee6";
+    picker.style.border = ring(!preset);
+    picker.classList.toggle("empty", preset); // shows the neutral wheel until you pick your own
+    picker.title = preset ? "Your own colour" : `Your own colour: ${paper}`;
+    hex.value = paper;
     paperRow.replaceChildren(
       ...PAPERS.map(([n, c]) => {
-        const b = h("button", { "aria-label": n, title: n, style: `width:28px;height:28px;border-radius:50%;background:${c};border:${c === paper ? "2px solid #141414;outline:1px solid #ECE9E3;outline-offset:1px" : "1px solid #444"}` });
+        const b = h("button", { "aria-label": n, title: n, style: `width:28px;height:28px;border-radius:50%;background:${c};border:${ring(c.toUpperCase() === paper.toUpperCase())}` });
         b.onclick = () => { paper = c; drawPapers(); };
         return b;
       }),
-      h("span", { class: "mono muted", style: "margin-left:auto" }, paper),
+      picker,
+      hex,
     );
   };
   drawPapers();
+  // starting template: a dropdown, Blank preselected; starters and finished artworks in their own groups
+  const tplSel = h("select", { class: "field", "aria-label": "Start from template", style: "width:100%" }) as HTMLSelectElement;
+  const opt = (k: string) => h("option", { value: k }, k);
+  const starters = Object.keys(TEMPLATES).filter((k) => k !== "Blank" && !ARTWORKS.includes(k));
+  tplSel.append(
+    opt("Blank"),
+    h("optgroup", { label: "Starting points" }, starters.map(opt)),
+    h("optgroup", { label: "Artworks" }, ARTWORKS.filter((k) => k in TEMPLATES).map(opt)),
+  );
+  tplSel.value = template;
+  const tplNote = h("span", { class: "muted", style: "font-size:12px" }, "An empty sketch: write your own, or ask Claude for one.");
+  tplSel.onchange = () => {
+    template = tplSel.value;
+    tplNote.textContent = templateNote(template) || "An empty sketch: write your own, or ask Claude for one.";
+    // Komorebi draws only light: start it on black paper
+    if (template.startsWith("Komorebi")) { paper = "#1A1A1A"; drawPapers(); }
+  };
   const create = h("button", { class: "btn primary" }, "Create project");
   create.onclick = async () => {
     const w = parseFloat(wIn.value);
@@ -67,11 +103,7 @@ export function openNewProject(o: { create: (p: Project) => Promise<void> }) {
         h("span", { class: "muted" }, "Size"), h("div", { style: "display:flex;gap:8px;align-items:center" }, [wIn, h("span", { class: "muted" }, "×"), hIn, h("span", { class: "muted" }, "mm")]),
         h("span", { class: "muted" }, "Margin"), h("div", { style: "display:flex;gap:8px;align-items:center" }, [mIn, h("span", { class: "muted" }, "mm")]),
         h("span", { class: "muted" }, "Paper"), paperRow,
-        h("span", { class: "muted" }, "Start from"), chips(Object.keys(TEMPLATES), template, (v) => {
-          template = v;
-          // Komorebi draws only light: start it on black paper
-          if (v.startsWith("Komorebi")) { paper = "#1A1A1A"; drawPapers(); }
-        }, "Template"),
+        h("span", { class: "muted" }, "Start from"), h("div", { style: "display:flex;flex-direction:column;gap:6px;min-width:0" }, [tplSel, tplNote]),
       ]),
       h("div", {}, [create]),
     ]),
