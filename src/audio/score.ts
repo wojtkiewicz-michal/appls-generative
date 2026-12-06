@@ -23,9 +23,9 @@ export const THEMES: { id: string; name: string; sub: string }[] = [
   { id: "slow-bloom", name: "Slow Bloom", sub: "pad swells, isolated piano, tape" },
   { id: "felt-circuit", name: "Felt and Circuit", sub: "piano over broken arpeggio" },
   { id: "late-room", name: "Late Room", sub: "piano and double bass, sparse" },
-  { id: "glass-seam", name: "Glass Seam", sub: "cold · glass, interference, a line that keeps mutating" },
-  { id: "inside-out", name: "Inside Out", sub: "between · struck metal, wood, beating drones" },
-  { id: "raw-hem", name: "Raw Hem", sub: "warm · wood, paper, crackle, no melody" },
+  { id: "glass-seam", name: "Glass Seam", sub: "cold · digital tones, clicks, a line that keeps mutating" },
+  { id: "inside-out", name: "Inside Out", sub: "between · sparks, arcing, relays, tuned taps" },
+  { id: "raw-hem", name: "Raw Hem", sub: "warm · wood, paper, knocks, no melody" },
 ];
 const TECH = new Set(["glass-seam", "inside-out", "raw-hem"]);
 
@@ -79,6 +79,98 @@ class Tape {
     });
     this.used = true;
   }
+}
+
+// electronic primitives, written into the tape (all short, discrete events)
+interface Tape {
+  spark(t: number, vel: number, pan: number, r: () => number): void;
+  arc(t: number, dur: number, vel: number, pan: number, r: () => number, buzzHz?: number): void;
+  buzz(t: number, dur: number, f: number, vel: number, pan: number, levels?: number): void;
+  data(t: number, dur: number, hold: number, vel: number, pan: number, r: () => number): void;
+  blip(t: number, f: number, dur: number, vel: number, pan: number, o?: { square?: boolean; levels?: number; from?: number; decay?: boolean }): void;
+  relay(t: number, vel: number, pan: number, r: () => number): void;
+}
+Tape.prototype.spark = function (this: Tape, t, vel, pan, r) {
+  const i0 = Math.max(0, Math.round(t * SR)), nd = Math.round((0.008 + r() * 0.018) * SR), n = Math.min(this.L.length - i0, nd);
+  const [gl, gr] = panGains(pan);
+  const f0 = 2500 + r() * 6000, f1 = 110 + r() * 120;
+  let ph = 0;
+  for (let i = 0; i < n; i++) {
+    const u = i / nd;
+    ph += (2 * Math.PI * f0 * Math.pow(f1 / f0, u)) / SR;
+    let v = Math.sin(ph) * Math.exp(-6.5 * u) * vel;
+    if (i < 4) v += (r() * 2 - 1) * vel * 1.4; // the crack itself
+    this.L[i0 + i] += v * gl;
+    this.R[i0 + i] += v * gr;
+  }
+  this.used = true;
+};
+Tape.prototype.arc = function (this: Tape, t, dur, vel, pan, r, buzzHz = 0) {
+  const i0 = Math.max(0, Math.round(t * SR)), n = Math.min(this.L.length - i0, Math.round(dur * SR));
+  const [gl, gr] = panGains(pan);
+  let flick = 1, next = 0, sign = 1;
+  const rate = 900 + r() * 2400;
+  for (let i = 0; i < n; i++) {
+    if (i >= next) { flick = r() < 0.3 ? 0 : 0.3 + r() * 0.7; next = i + Math.round((0.002 + r() * 0.012) * SR); }
+    let v = 0;
+    if (flick && r() < rate / SR) { v = (0.25 + r() * 0.75) * flick * vel * (sign = -sign); }
+    if (buzzHz && flick > 0.5) v += (Math.sin((2 * Math.PI * buzzHz * i) / SR) > 0 ? 1 : -1) * vel * 0.12 * flick;
+    if (v) { this.L[i0 + i] += v * gl; this.R[i0 + i] += v * gr; }
+  }
+  this.used = true;
+};
+Tape.prototype.buzz = function (this: Tape, t, dur, f, vel, pan, levels = 0) {
+  const i0 = Math.max(0, Math.round(t * SR)), n = Math.min(this.L.length - i0, Math.round(dur * SR));
+  const [gl, gr] = panGains(pan);
+  const edge = Math.round(0.0005 * SR);
+  for (let i = 0; i < n; i++) {
+    const ph = (f * i) / SR;
+    let v = (ph % 1) * 2 - 1; // saw: mains-like hum
+    if (levels) v = Math.round(v * levels) / levels;
+    v *= vel * Math.min(1, i / edge, (n - i) / edge);
+    this.L[i0 + i] += v * gl;
+    this.R[i0 + i] += v * gr;
+  }
+  this.used = true;
+};
+Tape.prototype.data = function (this: Tape, t, dur, hold, vel, pan, r) {
+  const i0 = Math.max(0, Math.round(t * SR)), n = Math.min(this.L.length - i0, Math.round(dur * SR));
+  const [gl, gr] = panGains(pan);
+  const edge = Math.round(0.0008 * SR);
+  let v = 0, h = Math.max(1, Math.round(hold));
+  for (let i = 0; i < n; i++) {
+    if (i % h === 0) { v = r() * 2 - 1; if (r() < 0.02) h = Math.max(1, Math.round(hold * (0.3 + r() * 2))); }
+    const e = vel * Math.min(1, i / edge, (n - i) / edge);
+    this.L[i0 + i] += v * e * gl;
+    this.R[i0 + i] += v * e * gr;
+  }
+  this.used = true;
+};
+Tape.prototype.blip = function (this: Tape, t, f, dur, vel, pan, o = {}) {
+  const i0 = Math.max(0, Math.round(t * SR)), n = Math.min(this.L.length - i0, Math.round(dur * SR));
+  const [gl, gr] = panGains(pan);
+  const att = Math.round(0.0004 * SR), rel = Math.round(0.003 * SR), gT = Math.round(0.008 * SR);
+  let ph = 0;
+  for (let i = 0; i < n; i++) {
+    const fm = o.from && i < gT ? f * Math.pow(o.from, 1 - i / gT) : f;
+    ph += (2 * Math.PI * fm) / SR;
+    let v = Math.sin(ph);
+    if (o.square) v = v > 0 ? 0.6 : -0.6;
+    if (o.levels) v = Math.round(v * o.levels) / o.levels;
+    const e = o.decay ? Math.exp((-5 * i) / n) : Math.min(1, i / att, (n - i) / rel);
+    v *= vel * e;
+    this.L[i0 + i] += v * gl;
+    this.R[i0 + i] += v * gr;
+  }
+  this.used = true;
+};
+Tape.prototype.relay = function (this: Tape, t, vel, pan, r) {
+  this.burst(t, vel, 2500 + r() * 2500, 6, 0.004, pan, r);
+  this.burst(t + 0.007 + r() * 0.014, vel * 0.55, 1100 + r() * 1600, 4, 0.006, pan, r);
+};
+function panGains(pan: number): [number, number] {
+  const p = (Math.max(-1, Math.min(1, pan)) + 1) * Math.PI / 4;
+  return [Math.cos(p), Math.sin(p)];
 }
 
 class Kit {
@@ -449,12 +541,24 @@ function fragments(inp: ScoreInput, r: () => number, minGap: number, prob: numbe
 
 /** Organically distributed events: a Poisson stream whose rate follows the drawing, each event
  * setting off a few more close by (clusters, like rain on objects), and some deliberate silences. */
-function clusters(inp: ScoreInput, r: () => number, from: number, to: number, base: number, coupling: number, branch: number) {
+/** Intensity 0..1: each stretch between meeting points builds from sparse to dense, drops after
+ * the meeting point, and the whole piece grows. This is what turns single noises into a soundscape. */
+function intensity(inp: ScoreInput, first: number) {
+  const cs = [...inp.convergence].sort((a, b) => a - b);
+  return (t: number) => {
+    let a = first, b = inp.length;
+    for (const c of cs) { if (c > t) { b = c; break; } a = c; }
+    const u = Math.max(0, Math.min(1, (t - a) / Math.max(0.5, b - a)));
+    return Math.max(0.06, (0.12 + 0.88 * Math.pow(u, 1.7)) * (0.55 + 0.45 * (t / inp.length)));
+  };
+}
+
+function clusters(inp: ScoreInput, r: () => number, from: number, to: number, base: number, coupling: number, branch: number, I: (t: number) => number = () => 1) {
   const out: { t: number; pan: number; depth: number; size: number }[] = [];
   const density = (t: number) => inp.strokes.filter((s) => Math.abs(s.t - t) < 0.6).length;
   let t = from;
   while (t < to) {
-    const rate = base * (0.4 + Math.min(3, density(t) * 0.25 * (0.4 + coupling * 1.4)));
+    const rate = base * I(t) * (0.4 + Math.min(3, density(t) * 0.25 * (0.4 + coupling * 1.4)));
     t += -Math.log(1 - r()) / Math.max(0.2, rate);
     if (t >= to) break;
     if (r() < 0.035) { t += 0.6 + r() * 1.2; continue; } // a hole
@@ -463,7 +567,7 @@ function clusters(inp: ScoreInput, r: () => number, from: number, to: number, ba
     out.push({ t, pan, depth: 0, size });
     let n = 0;
     let ct = t;
-    while (r() < branch && n < 7) {
+    while (r() < branch * (0.55 + 0.6 * I(t)) && n < 7) {
       ct += 0.02 + Math.pow(r(), 2) * 0.28;
       if (ct >= to) break;
       out.push({ t: ct, pan: Math.max(-1, Math.min(1, pan + (r() - 0.5) * 0.35)), depth: n + 1, size: size * (0.5 + r() * 0.6) });
@@ -503,9 +607,9 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
   const colour = ctx.createBiquadFilter();
   colour.type = "lowpass";
   colour.frequency.value = 20000;
-  if (inp.theme === "glass-seam") { colour.type = "highshelf"; colour.frequency.value = 3500; colour.gain.value = 6; wet.gain.value = 0.28; }
-  else if (inp.theme === "inside-out") wet.gain.value = 0.36;
-  else if (inp.theme === "raw-hem") { colour.frequency.value = 3800; colour.Q.value = 0.5; wet.gain.value = 0.3; dry.gain.value = 0.85; }
+  if (inp.theme === "glass-seam") { colour.type = "highshelf"; colour.frequency.value = 3500; colour.gain.value = 5; wet.gain.value = 0.16; }
+  else if (inp.theme === "inside-out") { colour.frequency.value = 3200; colour.Q.value = 0.6; wet.gain.value = 0.2; }
+  else if (inp.theme === "raw-hem") { colour.frequency.value = 3800; colour.Q.value = 0.5; wet.gain.value = 0.26; dry.gain.value = 0.85; }
   if (inp.theme === "glass-seam") {
     // no body: everything below the glass is taken away
     const hp = ctx.createBiquadFilter();
@@ -640,33 +744,44 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
       break;
     }
     case "glass-seam": {
-      // cold. A short cell that keeps reshaping itself; legible only where drawing and music meet.
-      k.crackle(first, L, 9 + pace * 12, 0.08, 14000);
+      // cold, slightly melodic: short hard-edged tones, a cell rewritten every section; legible only at meeting points.
+      // No beds: only events, thickening and thinning with the intensity curve.
+      const tp = k.tape!;
+      const I = intensity(inp, first);
       let cell = [76, 83, 86].map((m) => m + Math.floor(r() * 3) - 1);
       const step0 = 0.15 - pace * 0.05;
       const marks = [...new Set([first, ...mid, ...Array.from({ length: Math.floor(L / 4.5) }, (_, i) => first + (i + 1) * 4.5)])].filter((x) => x < L - 1).sort((a, b) => a - b);
-      const clamp = (m: number) => (m < 68 ? m + 12 : m > 93 ? m - 12 : m);
+      const clamp = (m: number) => (m < 70 ? m + 12 : m > 96 ? m - 12 : m);
       for (let si = 0; si < marks.length; si++) {
         const s0 = marks[si], s1 = si + 1 < marks.length ? marks[si + 1] : L - beat * (phraseLen + 1);
-        const p = s0 / L;
         const legible = mid.some((c) => Math.abs(c - s0) < 0.05);
         const ke = 3 + Math.floor(r() * 4), ne = 7 + Math.floor(r() * 6), rot = Math.floor(r() * ne);
         const accel = (r() - 0.5) * 0.7;
-        const step = step0 * (1 + 0.35 * Math.sin(Math.PI * 2 * (p * 1.3 + r() * 0.2)));
+        const step = step0 * (1 + 0.35 * Math.sin(Math.PI * 2 * ((s0 / L) * 1.3 + r() * 0.2)));
         const panBase = (r() - 0.5) * 1.2;
         let t = s0, i = 0, ni = 0;
         while (t < s1) {
+          const it = I(t);
           const quietBefore = mid.some((c) => t > c - 0.4 && t < c);
-          const on = ((((i + rot) * ke) % ne) < ke);
-          if (!quietBefore && on) {
-            const m = cell[ni % cell.length];
-            if (!legible && r() < 0.18 + p * 0.25) k.click(t, 0.12, 5000 + r() * 4000, panBase + (r() - 0.5) * 0.6); // a hole: the note is only its edge
-            else k.glass(t, m, legible ? 0.7 : 0.12 + r() * 0.25, legible ? 0.09 : 0.05 + r() * 0.04, legible ? 0 : panBase + (ni % 2 ? 0.25 : -0.25), r() < 0.25 ? 2 + r() * 7 : 0);
+          const on = (((i + rot) * ke) % ne) < ke;
+          if (!quietBefore && on && (legible || r() < 0.3 + 0.7 * it)) {
+            const m = cell[ni % cell.length], f = hz(m), pn = legible ? 0 : panBase + (ni % 2 ? 0.3 : -0.3);
+            const v = legible ? 0.16 : 0.07 + 0.1 * it;
+            const x = r();
+            if (legible) tp.blip(t, f, 0.22, v, 0, { decay: true });
+            else if (x < 0.16 + 0.2 * it) tp.burst(t, 0.14 + 0.1 * it, 5000 + r() * 5000, 1.2, 0.002, pn, r); // a hole: only the edge of the note
+            else if (x < 0.3) for (let q = 0; q < 3 + Math.floor(it * 5); q++) tp.blip(t + q * (0.018 + r() * 0.012), f, 0.012, v * (1 - q * 0.1), pn); // stutter
+            else if (x < 0.45) tp.blip(t, f, 0.03 + r() * 0.05, v * 0.8, pn, { square: true, levels: 3 + Math.floor(r() * 5) }); // coarse digital tone
+            else tp.blip(t, f, 0.03 + r() * 0.07, v, pn, { from: r() < 0.3 ? Math.pow(2, (r() < 0.5 ? 7 : -12) / 12) : 0 });
             ni++;
-          } else if (!quietBefore && r() < 0.25 + coupling * 0.3 * Math.min(3, inp.strokes.filter((x) => Math.abs(x.t - t) < 0.3).length)) {
-            k.click(t, 0.05 + r() * 0.06, 2500 + r() * 6000, (r() - 0.5) * 1.6, 0.003);
           }
-          if (!legible && r() < 0.025 + pace * 0.02) k.ratchet(t, 6 + Math.floor(r() * 10), 0.05, r() < 0.5 ? 0.012 : 0.09, 3000 + r() * 4000, 0.08, (r() - 0.5) * 1.4);
+          if (!quietBefore && r() < it * (0.35 + coupling * 0.25 * Math.min(3, inp.strokes.filter((x) => Math.abs(x.t - t) < 0.3).length))) {
+            const y = r();
+            if (y < 0.6) tp.burst(t + step * 0.5, 0.05 + 0.1 * it, 4000 + r() * 7000, 1.5, 0.0015, (r() - 0.5) * 1.8, r);
+            else if (y < 0.85) tp.data(t + step * 0.5, 0.008 + r() * 0.03 * it, 2 + r() * 10, 0.03 + 0.05 * it, (r() - 0.5) * 1.6, r);
+            else tp.spark(t + step * 0.5, 0.05 + 0.08 * it, (r() - 0.5) * 1.6, r);
+          }
+          if (!legible && !quietBefore && r() < 0.01 + 0.05 * it) tp.blip(t, hz(cell[0] - 12), 0.025, 0.1 * it, panBase, { square: true, levels: 4 });
           t += legible ? step0 * 2 : step * (1 + accel * ((t - s0) / Math.max(0.1, s1 - s0)));
           i++;
         }
@@ -679,65 +794,77 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
         else if (op === 4) cell = cell.map((m) => clamp(2 * cell[0] - m));
         else cell = cell.map((m, j) => (j % 2 ? clamp(m + 1) : m));
       }
-      for (const st of fragments(inp, r, 0.9, 0.35 + coupling * 0.4)) k.interference(st.t, 0.4 + 3.5 * Math.pow(st.len / maxLen, 0.7), hz(cell[0] - 12 + (st.layer % 3) * 7), 1.5 + r() * 6, 0.018, (r() - 0.5) * 1.2);
-      ending([...cell.slice(0, Math.min(cell.length, phraseLen)), cell[0]], (t, m) => k.glass(t, m, 1.6, 0.09, 0, 0));
-      k.click(L, 0.2, 6000, 0, 0.004);
-      k.interference(L, 2.5, hz(cell[0] - 12), 0.9, 0.02, 0);
+      // long strokes: a train of pulses that slows to a stop, its length from the stroke
+      for (const st of fragments(inp, r, 1.0, 0.3 + coupling * 0.35)) {
+        const n = 3 + Math.round(10 * Math.pow(st.len / maxLen, 0.7));
+        let tt = st.t, g = 0.03;
+        const f = hz(cell[st.layer % cell.length] - 12), pn = (r() - 0.5) * 1.4;
+        for (let q = 0; q < n && tt < L - 0.5; q++, g *= 1.18) { tp.blip(tt, f, 0.01, 0.05 * I(tt) + 0.02, pn); tt += g; }
+      }
+      ending([...cell.slice(0, Math.min(cell.length, phraseLen)), cell[0]], (t, m) => tp.blip(t, hz(m), 0.35, 0.16, 0, { decay: true }));
+      tp.burst(L, 0.25, 7000, 1.2, 0.002, 0, r);
       break;
     }
     case "inside-out": {
-      // between: struck metal and wood falling in clusters over beating drones; a figure slowly surfaces
-      k.crackle(first, L, 4 + pace * 6, 0.035, 5500);
-      k.interference(first, L - first, hz(38), 0.7, 0.02, -0.2);
-      k.interference(first, L - first, hz(57), 3.1, 0.012, 0.3);
-      const root = 57, scale = [0, 1, 5, 7, 8];
-      const motif = [scale[Math.floor(r() * 5)], scale[Math.floor(r() * 5)], scale[Math.floor(r() * 5)]].map((x, j) => root + 12 + x + (j === 2 ? 12 : 0));
+      // between: electric cracking and tapping. Sparks, arcing, relays, hum bursts, raw data; small tuned taps
+      // hint at a figure that surfaces later. Only events, building with the intensity curve.
+      const tp = k.tape!;
+      const I = intensity(inp, first);
+      const root = 69, scale = [0, 1, 5, 7, 8];
+      const motif = [0, 1, 2].map(() => root + 12 + scale[Math.floor(r() * 5)]);
       let mi = 0;
-      for (const e of clusters(inp, r, first, L - 0.8, 1.2 + pace * 2.2, coupling, 0.55)) {
+      for (const e of clusters(inp, r, first, L - 0.6, 2.6 + pace * 3.5, coupling, 0.6, I)) {
         if (mid.some((c) => e.t > c - 0.45 && e.t < c + 0.05)) continue;
-        const p = e.t / L, x = r();
-        if (x < 0.45) {
-          // pitches start nearly random; later the motif takes over more and more
-          const m = r() < p * 0.7 ? motif[mi++ % motif.length] : root + scale[Math.floor(r() * scale.length)] + 12 * Math.floor(r() * 3) - 12 + (r() < 0.3 - p * 0.25 ? 0.5 : 0);
-          k.metal(e.t, hz(m), 0.03 + e.size * 0.05, 0.5 + e.size * 2.2, e.pan, 0.7 + r() * 0.4);
-        } else if (x < 0.72) k.wood(e.t, 260 + r() * 700, 0.05 + e.size * 0.08, e.pan);
-        else if (x < 0.87) k.click(e.t, 0.06 + e.size * 0.1, 1500 + r() * 6000, e.pan, 0.004 + r() * 0.01);
-        else if (x < 0.96) k.paper(e.t, 0.05 + e.size * 0.3, 0.06, e.pan, 2500);
-        else k.thud(e.t, 0.12 + e.size * 0.15, e.pan);
+        const it = I(e.t), x = r(), v = (0.06 + e.size * 0.12) * (0.45 + 0.55 * it);
+        if (x < 0.24) tp.spark(e.t, v * 1.3, e.pan, r);
+        else if (x < 0.36) tp.arc(e.t, 0.02 + r() * (0.08 + 0.35 * it), v * 1.1, e.pan, r, r() < 0.35 ? [50, 100, 150][Math.floor(r() * 3)] : 0);
+        else if (x < 0.52) tp.relay(e.t, v * 1.2, e.pan, r);
+        else if (x < 0.78) {
+          // tuned tap: random at first, the figure more and more often
+          const m = r() < (e.t / L) * 0.75 ? motif[mi++ % 3] : root + scale[Math.floor(r() * 5)] + 12 * Math.floor(r() * 2);
+          tp.partials(e.t, [hz(m)], [v * 0.9], [0.01 + r() * 0.02], e.pan);
+          tp.burst(e.t, v * 0.5, hz(m) * 3, 3, 0.002, e.pan, r);
+        } else if (x < 0.88) tp.buzz(e.t, 0.015 + r() * 0.07 * (0.5 + it), [50, 100, 150][Math.floor(r() * 3)], v * 0.6, e.pan, r() < 0.5 ? 6 : 0);
+        else tp.data(e.t, 0.006 + r() * 0.05 * it, 1 + r() * 14, v * 0.7, e.pan, r);
       }
-      for (const st of fragments(inp, r, 1.4, 0.3 + coupling * 0.3)) k.rub(st.t, 0.4 + 2.5 * Math.pow(st.len / maxLen, 0.7), 0.03, (r() - 0.5) * 1.4, 500 + r() * 900);
-      for (const c of mid) {
-        motif.forEach((m, j) => k.metal(c + j * beat * 0.75, hz(m), 0.09, 2.6, (j - 1) * 0.4, 1));
-        k.wood(c, 300, 0.1, 0);
-        k.interference(c - 0.2, 2.5, hz(motif[0] - 24), 1.3, 0.05, 0);
-      }
-      ending(motif, (t, m) => k.metal(t, hz(m), 0.1, 3, 0, 1));
-      k.metal(L, hz(root - 12), 0.08, 4, 0, 0.6);
-      k.thud(L, 0.25, 0);
+      // long strokes: a run of arcing whose length follows the stroke (capped, never a bed)
+      for (const st of fragments(inp, r, 1.6, 0.25 + coupling * 0.3)) tp.arc(st.t, Math.min(0.6, 0.08 + 0.5 * Math.pow(st.len / maxLen, 0.8)), 0.08 * (0.5 + I(st.t)), (r() - 0.5) * 1.4, r, 100);
+      const meet = (c: number, final: boolean) => {
+        motif.forEach((m, j) => { tp.partials(c + j * beat * 0.6, [hz(m)], [0.16], [0.04], (j - 1) * 0.4); tp.relay(c + j * beat * 0.6, 0.1, (j - 1) * 0.4, r); });
+        tp.spark(c, 0.2, 0, r);
+        if (final) tp.buzz(c, 0.12, 50, 0.1, 0, 5);
+      };
+      for (const c of mid) meet(c, false);
+      ending(motif, (t, m) => { tp.partials(t, [hz(m)], [0.16], [0.05], 0); tp.relay(t, 0.1, 0, r); });
+      meet(L, true);
       break;
     }
     case "raw-hem": {
-      // warm, no melody: physical sounds distributed like weather, softened and close, with silences
-      k.crackle(first, L, 10 + pace * 14, 0.07, 2000);
-      for (const e of clusters(inp, r, first, L - 0.5, 1.6 + pace * 2.6, coupling, 0.62)) {
+      // warm, no melody, no beds: wood, paper, thuds and knocks distributed like weather; pacing and intensity
+      // build the scape; long strokes become a bouncing run of taps coming to rest.
+      const I = intensity(inp, first);
+      for (const e of clusters(inp, r, first, L - 0.5, 2.4 + pace * 3.2, coupling, 0.62, I)) {
         if (mid.some((c) => e.t > c - 0.5 && e.t < c + 0.8)) continue; // room around the knock
-        const x = r();
-        if (x < 0.4) k.wood(e.t, 140 + Math.pow(r(), 1.5) * 760, 0.05 + e.size * 0.1, e.pan);
-        else if (x < 0.58) k.paper(e.t, 0.04 + e.size * 0.5, 0.05 + e.size * 0.05, e.pan, 900 + r() * 1100);
-        else if (x < 0.72) k.thud(e.t, 0.1 + e.size * 0.2, e.pan);
-        else if (x < 0.84) k.click(e.t, 0.05 + e.size * 0.08, 700 + r() * 1800, e.pan, 0.008 + r() * 0.02, 2);
-        else if (x < 0.94) k.rub(e.t, 0.3 + e.size * 1.4, 0.03 + e.size * 0.03, e.pan, 400 + r() * 900);
-        else k.metal(e.t, 180 + r() * 500, 0.025, 0.6 + e.size, e.pan, 0.45);
+        const it = I(e.t), x = r(), v = (0.06 + e.size * 0.12) * (0.4 + 0.6 * it);
+        if (x < 0.42) k.wood(e.t, 140 + Math.pow(r(), 1.5) * 760, v, e.pan);
+        else if (x < 0.6) k.paper(e.t, 0.03 + e.size * 0.2, v * 0.7, e.pan, 900 + r() * 1100);
+        else if (x < 0.75) k.thud(e.t, v * 1.8, e.pan);
+        else if (x < 0.9) k.click(e.t, v * 0.9, 600 + r() * 1600, e.pan, 0.008 + r() * 0.02, 2);
+        else { k.wood(e.t, 200 + r() * 400, v, e.pan); k.wood(e.t + 0.03 + r() * 0.06, 180 + r() * 400, v * 0.7, e.pan); } // knuckle
       }
-      for (const st of fragments(inp, r, 1.2, 0.35 + coupling * 0.4)) k.creak(st.t, 0.5 + 3 * Math.pow(st.len / maxLen, 0.7), 0.05, (r() - 0.5) * 1.2, 250 + r() * 500);
-      // convergence: no tune, a knock (several objects at once), then a held breath
+      for (const st of fragments(inp, r, 1.2, 0.35 + coupling * 0.4)) {
+        let tt = st.t, g = 0.09 + 0.12 * Math.pow(st.len / maxLen, 0.6), v = 0.1 * (0.5 + I(st.t));
+        const f = 160 + r() * 380, pn = (r() - 0.5) * 1.2;
+        while (g > 0.012 && tt < L - 0.4) { k.wood(tt, f * (1 + (r() - 0.5) * 0.06), v, pn); tt += g; g *= 0.72; v *= 0.82; }
+      }
+      // meeting points: no tune, a knock (several objects at once), then a held breath
       const knock = (c: number, v: number) => {
         for (let j = 0; j < 5; j++) k.wood(c + r() * 0.045, 160 + r() * 520, v * (0.6 + r() * 0.4), (r() - 0.5) * 0.5);
         k.thud(c, v * 2.2, 0);
-        k.paper(c, 0.12, v * 0.6, 0, 1800);
+        k.paper(c, 0.1, v * 0.6, 0, 1800);
       };
-      for (const c of mid) knock(c, 0.12);
-      knock(L, 0.15);
+      for (const c of mid) knock(c, 0.13);
+      knock(L, 0.16);
       break;
     }
     default: {
@@ -773,10 +900,10 @@ export async function renderScore(inp: ScoreInput): Promise<AudioBuffer> {
     // clicks and knocks have sharp peaks: round them off (about 14 dB above the average) so the theme sits as loud as the others
     let s2 = 0, c2 = 0;
     for (let ch = 0; ch < buf.numberOfChannels; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < d.length; i++) { s2 += d[i] * d[i]; c2++; } }
-    const lim = Math.sqrt(s2 / Math.max(1, c2)) * 5;
+    const lim = Math.sqrt(s2 / Math.max(1, c2)) * 3.5;
     if (lim > 0) for (let ch = 0; ch < buf.numberOfChannels; ch++) {
       const d = buf.getChannelData(ch);
-      for (let i = 0; i < d.length; i++) { const v = d[i], a = Math.abs(v); if (a > lim) d[i] = Math.sign(v) * (lim + (a - lim) / (1 + (a - lim) / lim)); }
+      for (let i = 0; i < d.length; i++) { const v = d[i], a = Math.abs(v); if (a > lim) d[i] = Math.sign(v) * (lim + (a - lim) / (1 + (2 * (a - lim)) / lim)); }
     }
   }
   let peak = 0, sum = 0, cnt = 0;
