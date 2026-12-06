@@ -36,34 +36,40 @@ export function openNewProject(o: { create: (p: Project) => Promise<void> }) {
   setSize();
   wIn.oninput = hIn.oninput = () => (format = "Custom");
   const paperRow = h("div", { style: "display:flex;gap:10px;align-items:center;flex-wrap:wrap" });
-  const ring = (on: boolean) => (on ? "2px solid #141414;outline:1px solid #ECE9E3;outline-offset:1px" : "1px solid #444");
+  const ring = (el: HTMLElement, on: boolean) => {
+    el.style.border = on ? "2px solid #141414" : "1px solid #444";
+    el.style.outline = on ? "1px solid #ECE9E3" : "none";
+    el.style.outlineOffset = "1px";
+  };
   // your own colour: a picker (system colour wheel on iPad and PC) and an editable hex value
   const picker = h("input", { type: "color", "aria-label": "Choose your own paper colour", class: "swatchpick" }) as HTMLInputElement;
   const hex = h("input", { class: "field mono", "aria-label": "Paper colour (hex)", spellcheck: "false", style: "width:92px;font-size:12px;margin-left:auto" }) as HTMLInputElement;
-  picker.oninput = () => { paper = picker.value.toUpperCase(); drawPapers(); };
+  // live while you drag in the colour window; it closes only when you click away or press Done
+  picker.oninput = () => { paper = picker.value.toUpperCase(); drawPapers(true); };
+  picker.onchange = () => { paper = picker.value.toUpperCase(); drawPapers(true); };
   hex.onchange = () => {
     let v = hex.value.trim();
     if (!v.startsWith("#")) v = "#" + v;
     if (/^#[0-9a-f]{3}$/i.test(v)) v = "#" + [...v.slice(1)].map((c) => c + c).join("");
     if (/^#[0-9a-f]{6}$/i.test(v)) paper = v.toUpperCase();
     drawPapers();
+    hex.value = paper;
   };
-  const drawPapers = () => {
+  // swatches are built once and only restyled: re-creating the picker would close its colour window mid-drag
+  const swatches = PAPERS.map(([n, c]) => {
+    const btn = h("button", { "aria-label": n, title: n, style: `width:28px;height:28px;border-radius:50%;background:${c}` });
+    btn.onclick = () => { paper = c; drawPapers(); };
+    return { c, btn };
+  });
+  paperRow.append(...swatches.map((x) => x.btn), picker, hex);
+  const drawPapers = (fromPicker = false) => {
     const preset = PAPERS.some(([, c]) => c.toUpperCase() === paper.toUpperCase());
-    picker.value = /^#[0-9a-f]{6}$/i.test(paper) ? paper.toLowerCase() : "#f2eee6";
-    picker.style.border = ring(!preset);
+    for (const { c, btn } of swatches) ring(btn, c.toUpperCase() === paper.toUpperCase());
+    if (!fromPicker) picker.value = /^#[0-9a-f]{6}$/i.test(paper) ? paper.toLowerCase() : "#f2eee6";
+    ring(picker, !preset);
     picker.classList.toggle("empty", preset); // shows the neutral wheel until you pick your own
     picker.title = preset ? "Your own colour" : `Your own colour: ${paper}`;
-    hex.value = paper;
-    paperRow.replaceChildren(
-      ...PAPERS.map(([n, c]) => {
-        const b = h("button", { "aria-label": n, title: n, style: `width:28px;height:28px;border-radius:50%;background:${c};border:${ring(c.toUpperCase() === paper.toUpperCase())}` });
-        b.onclick = () => { paper = c; drawPapers(); };
-        return b;
-      }),
-      picker,
-      hex,
-    );
+    if (document.activeElement !== hex) hex.value = paper;
   };
   drawPapers();
   // starting template: a dropdown, Blank preselected; starters and finished artworks in their own groups

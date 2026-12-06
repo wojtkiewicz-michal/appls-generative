@@ -159,5 +159,5 @@ export const ARTWORKS = ["Scribble pen (image)", "Cracked strata", "Murmuration"
 /** First comment line of a template, as a one-line description. */
 export function templateNote(name: string): string {
   const first = (TEMPLATES[name] ?? "").split("\n").find((l) => l.startsWith("//"));
-  return first ? first.replace(/^\/\/\s*/, "").replace(/^[^·]*·\s*/, "") : "";
+  return first ? first.replace(/^\/\/\s*/, "").replace(/^.*·\s*/, "") : "";
 }
