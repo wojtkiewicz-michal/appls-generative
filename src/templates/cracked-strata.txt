@@ -1,0 +1,634 @@
+// Cracked strata · layered crack lines, organic offsets between them, and every thin strip filled with
+// leaning ticks in one colour family plus accents. The final image is the ticks only.
+// Order of construction:
+//   1 cracks:      near-horizontal cracked-ice polylines from the edges or branching off each other (wedges)
+//   2 fragments:   kinked, broken polylines in the gaps, free ends allowed
+//   3 offsets:     organic offsets of 1 and 2 (no interpolation), stacked from one side; they die off,
+//                  merge and stop on neighbours
+//   ticks:         each thin strip (between a line and the next one along its side) gets ticks with its own
+//                  lean, spacing, colour and thickness, kept clear of the lines by the strip gap
+//   4 late cracks: a second, steeper cracked-ice set (each crack's angle drawn from a range) that cuts gaps
+//                  through the ticks; across one, a strip re-rolls colour, lean and thickness
+// One layer per colour and thickness (= one pen each), light colours first.
+import { sketch, param } from 'appls'
+
+type Pt = [number, number]
+interface Line { id: number; pts: Pt[]; order: number; sides: number[]; parent: number }
+interface Attr { col: number; w: number; lean: number; sp: number }
+
+const RAD = Math.PI / 180
+
+export default sketch((s) => {
+  const t0 = Date.now()
+  // ---------------------------------------------------------------- parameters
+  const n1 = param('1 Cracks · count', 12, { min: 1, max: 100, step: 1 })
+  const tilt = param('1 Cracks · tilt', 0, { min: -45, max: 45, step: 1, unit: '°' })
+  const range = param('1 Cracks · angle range ±', 12, { min: 0, max: 60, step: 1, unit: '°' })
+  const branchP = param('1 Cracks · branching (wedges)', 0.45, { min: 0, max: 1 })
+  const kinkRate = param('1 Cracks · kinks per 100 mm', 3, { min: 0, max: 20, step: 0.5 })
+  const kinkDeg = param('1 Cracks · kink angle', 18, { min: 0, max: 60, step: 1, unit: '°' })
+  const wander = param('1 Cracks · wander', 0.3, { min: 0, max: 1.5 })
+
+  const n2 = param('2 Fragments · count', 10, { min: 0, max: 150, step: 1 })
+  const len2 = param('2 Fragments · length', 90, { min: 10, max: 400, step: 5, unit: 'mm' })
+  const kink2 = param('2 Fragments · kink boost', 2.5, { min: 1, max: 6 })
+
+  const sp = param('3 Offsets · spacing', 3, { min: 0.8, max: 15, step: 0.1, unit: 'mm' })
+  const spVar = param('3 Offsets · spacing variation', 0.35, { min: 0, max: 0.9 })
+  const organic = param('3 Offsets · organic drift', 0.3, { min: 0, max: 1.5 })
+  const sideMode: number = param('3 Offsets · side: 0 down, 1 up, 2 random, 3 both', 2 as number, { min: 0, max: 3, step: 1 })
+  const dieRate = param('3 Offsets · die-off per 100 mm', 0.8, { min: 0, max: 10, step: 0.1 })
+  const mergeK = param('3 Offsets · merge distance (× spacing)', 0.5, { min: 0.2, max: 0.9 })
+  const regrow = param('3 Offsets · regrow at ends', 5, { min: 0, max: 30, step: 0.5, unit: 'mm' })
+  const follow = param('3 Offsets · follow local curve', 0.2, { min: 0, max: 1 })
+  const fillVoids = param('3 Offsets · fill voids from the other side', true)
+
+  const gap = param('Ticks · strip gap', 0.4, { min: 0, max: 3, step: 0.05, unit: 'mm' })
+  const tickSp = param('Ticks · spacing', 1.2, { min: 0.3, max: 6, step: 0.05, unit: 'mm' })
+  const tickSpVar = param('Ticks · spacing variation per strip', 0.45, { min: 0, max: 0.9 })
+  const tickJit = param('Ticks · spacing jitter', 0.25, { min: 0, max: 0.9 })
+  const perp = param('Ticks · perpendicular to strip (off = vertical)', false)
+  const leanMax = param('Ticks · lean range ±', 15, { min: 0, max: 60, step: 1, unit: '°' })
+  const angJit = param('Ticks · angle jitter', 3, { min: 0, max: 20, step: 0.5, unit: '°' })
+  const lenMin = param('Ticks · min length (× strip)', 0.6, { min: 0.1, max: 1 })
+
+  const n4 = param('4 Late cracks · count', 4, { min: 0, max: 40, step: 1 })
+  const gap4 = param('4 Late cracks · gap', 2, { min: 0, max: 6, step: 0.1, unit: 'mm' })
+  const steepMin = param('4 Late cracks · steepness min', 20, { min: 0, max: 89, step: 1, unit: '°' })
+  const steepMax = param('4 Late cracks · steepness max', 70, { min: 0, max: 89, step: 1, unit: '°' })
+  const wob4 = param('4 Late cracks · wobble ±', 6, { min: 0, max: 30, step: 1, unit: '°' })
+  const branch4 = param('4 Late cracks · branching', 0.3, { min: 0, max: 1 })
+
+  const palSeed = param('Colour · palette seed', 1, { min: 1, max: 999, step: 1 })
+  const hue = param('Colour · family hue', 140, { min: 0, max: 360, step: 1, unit: '°' })
+  const hueSpread = param('Colour · hue spread ±', 18, { min: 0, max: 60, step: 1, unit: '°' })
+  const darkest = param('Colour · darkest', 0.38, { min: 0.15, max: 0.8 })
+  const lightest = param('Colour · lightest', 0.8, { min: 0.3, max: 0.95 })
+  const chroma = param('Colour · chroma', 0.12, { min: 0.02, max: 0.3, step: 0.005 })
+  const famN = param('Colour · family size', 7, { min: 5, max: 10, step: 1 })
+  const accN = param('Colour · accents', 1, { min: 0, max: 2, step: 1 })
+  const accShare = param('Colour · accent share', 0.08, { min: 0, max: 0.5, step: 0.01 })
+  const custom = param('Colour · custom colours', false)
+
+  const thN = param('Thickness · presets', 6, { min: 5, max: 10, step: 1 })
+  const thin = param('Thickness · thinnest', 0.2, { min: 0.05, max: 2, step: 0.05, unit: 'mm' })
+  const thick = param('Thickness · thickest', 0.8, { min: 0.1, max: 4, step: 0.05, unit: 'mm' })
+  const perTick = param('Thickness · per tick (off = per strip)', false)
+  const passes = param('Thickness · as pen passes (one pen per colour)', false)
+  const passPen = passes ? param('Thickness · pass pen width', 0.2, { min: 0.05, max: 1, step: 0.05, unit: 'mm' }) : 0.2
+
+  const showHelp = param('Show helper lines', false)
+  const show1 = showHelp ? param('Show · 1 cracks', true) : false
+  const show2 = showHelp ? param('Show · 2 fragments', true) : false
+  const show3 = showHelp ? param('Show · 3 offsets', true) : false
+  const show4 = showHelp ? param('Show · 4 late cracks', true) : false
+  const showT = showHelp ? param('Show · ticks', true) : true
+
+  // ---------------------------------------------------------------- palette (own seed: stable across composition seeds)
+  const pr = rng(palSeed * 7919 + 13)
+  const pal: string[] = [], tags: string[] = [], palL: number[] = []
+  for (let i = 0; i < famN; i++) {
+    const L = darkest + ((lightest - darkest) * (i + 0.5 * pr())) / famN
+    const h = hue + (pr() * 2 - 1) * hueSpread
+    pal.push(oklchHex(L, chroma * (0.7 + 0.5 * pr()), h)); tags.push(`F${i + 1}`); palL.push(L)
+  }
+  for (let i = 0; i < accN; i++) {
+    const h = hue + 180 + (i === 0 ? -1 : 1) * (12 + 18 * pr()) // split complementary
+    const L = 0.55 + 0.2 * pr()
+    pal.push(oklchHex(L, Math.min(0.3, chroma * 1.5 + 0.03), h)); tags.push(`A${i + 1}`); palL.push(L)
+  }
+  if (custom) for (let i = 0; i < pal.length; i++) pal[i] = param(`Colour · ${tags[i]}`, pal[i])
+  const famIdx = [...Array(famN).keys()], accIdx = [...Array(accN).keys()].map((i) => famN + i)
+  const widths: number[] = []
+  for (let i = 0; i < thN; i++) widths.push(Math.round(thin * Math.pow(Math.max(thick, thin) / thin, i / (thN - 1)) * 100) / 100)
+
+  // ---------------------------------------------------------------- grids
+  const B = s.bounds, W = B.w, H = B.h
+  const res = Math.max(0.2, Math.sqrt((W * H) / 2.5e6))
+  const gw = Math.ceil(W / res) + 1, gh = Math.ceil(H / res) + 1, GN = gw * gh
+  const ids = new Int32Array(GN)  // structure lines (1, 2, 3)
+  const ids4 = new Int32Array(GN) // late cracks
+  const cellOf = (x: number, y: number) => {
+    const i = Math.min(gw - 1, Math.max(0, Math.round(x / res))), j = Math.min(gh - 1, Math.max(0, Math.round(y / res)))
+    return j * gw + i
+  }
+  const rLine = res * 0.8
+  const mark = (G: Int32Array, pts: Pt[], id: number, r: number) => {
+    const rp = Math.ceil(r / res)
+    const dot = (x: number, y: number) => {
+      const ci = Math.round(x / res), cj = Math.round(y / res)
+      for (let j = cj - rp; j <= cj + rp; j++) {
+        if (j < 0 || j >= gh) continue
+        for (let i = ci - rp; i <= ci + rp; i++) {
+          if (i < 0 || i >= gw) continue
+          if ((i - ci) ** 2 + (j - cj) ** 2 <= rp * rp + 0.5) G[j * gw + i] = id
+        }
+      }
+    }
+    for (let k = 1; k < pts.length; k++) {
+      const [ax, ay] = pts[k - 1], [bx, by] = pts[k]
+      const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / (res * 0.5)))
+      for (let q = 0; q <= n; q++) dot(ax + ((bx - ax) * q) / n, ay + ((by - ay) * q) / n)
+    }
+  }
+  /** true if no other line within r of (x, y) */
+  const free = (x: number, y: number, r: number, ignore: number) => {
+    const rp = Math.ceil(r / res), ci = Math.round(x / res), cj = Math.round(y / res)
+    for (let j = cj - rp; j <= cj + rp; j++) {
+      if (j < 0 || j >= gh) continue
+      for (let i = ci - rp; i <= ci + rp; i++) {
+        if (i < 0 || i >= gw || (i - ci) ** 2 + (j - cj) ** 2 > rp * rp) continue
+        const v = ids[j * gw + i]
+        if (v !== 0 && v !== ignore) return false
+      }
+    }
+    return true
+  }
+
+  // ---------------------------------------------------------------- crack growth (cracked-ice logic)
+  const span = Math.max(range, 2) * RAD
+  const lo1 = tilt * RAD - span, hi1 = tilt * RAD + span
+  const lo = lo1, hi = hi1
+  /** Grow from (x, y) along angle a, dir +1 right / -1 left, until an edge, another line, or maxLen. */
+  const grow = (G: Int32Array, x: number, y: number, a: number, dir: number, maxLen: number, kr: number, ignoreId: number, ignoreLen: number, lo = lo1, hi = hi1): Pt[] => {
+    const pts: Pt[] = [[x, y]]
+    const step = 1
+    let L = 0
+    while (L < maxLen) {
+      a += wander * 0.06 * s.gauss()
+      if (kr > 0 && s.random() < (kr * step) / 100) a += (s.random() < 0.5 ? -1 : 1) * kinkDeg * RAD * s.random(0.4, 1)
+      if (a > hi) a = 2 * hi - a
+      if (a < lo) a = 2 * lo - a
+      a = Math.min(hi, Math.max(lo, a))
+      const nx = x + dir * Math.cos(a) * step, ny = y + dir * Math.sin(a) * step
+      const ns = Math.max(1, Math.ceil(step / (res * 0.7)))
+      let stop = false
+      for (let q = 1; q <= ns; q++) {
+        const px = x + ((nx - x) * q) / ns, py = y + ((ny - y) * q) / ns
+        if (px < 0 || px > W || py < 0 || py > H) {
+          pts.push([Math.min(W, Math.max(0, px)), Math.min(H, Math.max(0, py))]); stop = true; break
+        }
+        const v = G[cellOf(px, py)]
+        if (v !== 0 && !(v === ignoreId && L < ignoreLen)) { pts.push([px, py]); stop = true; break }
+      }
+      if (stop) break
+      x = nx; y = ny; L += step
+      pts.push([x, y])
+    }
+    return pts
+  }
+  const localAngle = (p: Pt[], k: number) => {
+    const a = p[Math.max(0, k - 2)], b = p[Math.min(p.length - 1, k + 2)]
+    return Math.atan2(b[1] - a[1], b[0] - a[0])
+  }
+  /** One cracked-ice set: edge starts or branches off existing members (wedges). */
+  const crackSet = (G: Int32Array, count: number, firstId: number): { id: number; pts: Pt[] }[] => {
+    const out: { id: number; pts: Pt[] }[] = []
+    let id = firstId, tries = 0
+    while (out.length < count && tries++ < count * 6) {
+      let pts: Pt[]
+      if (out.length && s.random() < branchP) {
+        const tot = out.reduce((a, c) => a + c.pts.length, 0)
+        let r = s.random() * tot, par = out[0]
+        for (const c of out) { r -= c.pts.length; if (r <= 0) { par = c; break } }
+        if (par.pts.length < 8) continue
+        const k = Math.floor(s.random(0.1, 0.9) * par.pts.length)
+        const pa = localAngle(par.pts, k)
+        const sign = s.random() < 0.5 ? -1 : 1
+        let a = pa + sign * s.random(0.35, 1) * span
+        if (a > hi || a < lo) a = pa - sign * s.random(0.35, 1) * span
+        a = Math.min(hi, Math.max(lo, a))
+        const dir = s.random() < 0.5 ? -1 : 1
+        pts = grow(G, par.pts[k][0], par.pts[k][1], a, dir, Infinity, kinkRate, par.id, 4)
+      } else {
+        const dir = s.random() < 0.5 ? -1 : 1
+        pts = grow(G, dir > 0 ? 0.01 : W - 0.01, s.random(0.03, 0.97) * H, s.random(lo, hi), dir, Infinity, kinkRate, -1, 0)
+      }
+      if (pathLength(pts) < 5) continue
+      if (pts[pts.length - 1][0] < pts[0][0]) pts.reverse()
+      mark(G, pts, id, rLine)
+      out.push({ id: id++, pts })
+    }
+    return out
+  }
+
+  const pickSides = (): number[] =>
+    sideMode === 0 ? [1] : sideMode === 1 ? [-1] : sideMode === 3 ? [1, -1] : [s.random() < 0.5 ? 1 : -1]
+
+  // ---------------------------------------------------------------- 1 cracks
+  const lines: Line[] = []
+  let nextId = 2
+  for (const c of crackSet(ids, n1, nextId)) { lines.push({ id: c.id, pts: c.pts, order: 1, sides: pickSides(), parent: 0 }); nextId = c.id + 1 }
+
+  // ---------------------------------------------------------------- 2 fragments (kinked, free ends)
+  const clear2 = Math.max(1.5 * sp, 2)
+  for (let c = 0; c < n2; c++) {
+    let x = 0, y = 0, ok = false
+    for (let t = 0; t < 40 && !ok; t++) {
+      x = s.random(0.03, 0.97) * W; y = s.random(0.03, 0.97) * H
+      ok = free(x, y, clear2, -1)
+    }
+    if (!ok) continue
+    const a = s.random(lo, hi), L = len2 * s.random(0.5, 1.5)
+    const r = grow(ids, x, y, a, 1, L / 2, kinkRate * kink2, -1, 0)
+    const l = grow(ids, x, y, a, -1, L / 2, kinkRate * kink2, -1, 0)
+    const pts = l.reverse().concat(r.slice(1))
+    if (pathLength(pts) < 5) continue
+    if (pts[pts.length - 1][0] < pts[0][0]) pts.reverse()
+    const id = nextId++
+    mark(ids, pts, id, rLine)
+    lines.push({ id, pts, order: 2, sides: pickSides(), parent: 0 })
+  }
+
+  // ---------------------------------------------------------------- 3 organic offsets, generation by generation
+  const ds = Math.min(1, sp / 2)
+  const clearR = mergeK * sp
+  const minPiece = Math.max(3, 1.5 * sp)
+  const offsetLine = (src: Line, side: number, gen: number): Pt[][] => {
+    const P = resample(src.pts, ds)
+    if (P.length < 3) return []
+    // regrow: extend the source past its ends along its end tangents, so gaps left by die-offs close again
+    if (regrow > 0) {
+      const ext = (end: number) => {
+        const k = end ? P.length - 1 : 0, j = end ? Math.max(0, k - 4) : Math.min(P.length - 1, 4)
+        let a = Math.atan2(P[k][1] - P[j][1], P[k][0] - P[j][0])
+        const fwd = Math.cos(a) >= 0 ? 1 : -1 // heading right or left
+        let ah = fwd > 0 ? a : a - Math.PI     // as a rightward angle
+        ah = Math.min(hi, Math.max(lo, ah))
+        a = fwd > 0 ? ah : ah + Math.PI
+        const L = s.random(0, regrow), out: Pt[] = []
+        for (let d = ds; d <= L; d += ds) out.push([P[k][0] + Math.cos(a) * d, P[k][1] + Math.sin(a) * d])
+        return out
+      }
+      const head = ext(0).reverse(), tail = ext(1)
+      P.unshift(...head); P.push(...tail)
+    }
+    const n = P.length
+    const ox = s.random(0, 500), oy = s.random(0, 500)
+    const out: Pt[][] = []
+    let cur: Pt[] = [], skip = 0, arc = 0
+    const flush = () => { if (cur.length > 1 && pathLength(cur) >= minPiece) out.push(smooth(cur)); cur = [] }
+    for (let i = 0; i < n; i++, arc += ds) {
+      const a = P[Math.max(0, i - 2)], b = P[Math.min(n - 1, i + 2)]
+      let tx = b[0] - a[0], ty = b[1] - a[1]
+      const tl = Math.hypot(tx, ty) || 1
+      tx /= tl; ty /= tl
+      // blend of the strata normal (keeps stacks near-horizontal) and the local normal (follows curves; high values curl)
+      let nx = (1 - follow) * -Math.sin(tilt * RAD) * side + follow * -ty * side
+      let ny = (1 - follow) * Math.cos(tilt * RAD) * side + follow * tx * side
+      const nl = Math.hypot(nx, ny) || 1
+      nx /= nl; ny /= nl
+      let d = sp * (1 + spVar * s.noise(ox + arc / 45, oy + gen * 0.37))
+      d += organic * sp * 0.5 * s.noise(ox + arc / 9, oy + 50 + gen * 0.9)
+      d = Math.max(0.3 * sp, d)
+      const x = P[i][0] + nx * d, y = P[i][1] + ny * d
+      if (skip > 0) { skip -= ds; continue }
+      let ok = x > 0.3 && x < W - 0.3 && y > 0.3 && y < H - 0.3 && free(x, y, clearR, src.id)
+      if (ok && cur.length) {
+        const p = cur[cur.length - 1]
+        if ((x - p[0]) * tx + (y - p[1]) * ty <= 0) continue // folds back at a concave kink: drop the point
+      }
+      if (ok) cur.push([x, y])
+      else flush()
+      if (ok && s.random() < (dieRate * ds) / 100) { flush(); skip = s.random(3, 25) }
+    }
+    flush()
+    return out
+  }
+  const maxGen = Math.min(400, Math.ceil((2 * H) / sp) + 10)
+  const stack = (start: Line[], sidesOf: (l: Line) => number[]) => {
+    let active = start, first = true
+    for (let gen = 0; gen < maxGen && active.length; gen++) {
+      const next: Line[] = []
+      shuffle(active, () => s.random())
+      for (const src of active)
+        for (const side of first ? sidesOf(src) : src.sides)
+          for (const pts of offsetLine(src, side, gen)) {
+            const id = nextId++
+            mark(ids, pts, id, rLine)
+            const ln: Line = { id, pts, order: 3, sides: [side], parent: src.id }
+            lines.push(ln); next.push(ln)
+          }
+      active = next; first = false
+    }
+  }
+  // pass 1: each line stacks offsets on its chosen side
+  stack(lines.slice(), (l) => l.sides)
+  // pass 2: whatever pass 1 left empty (gaps nobody stacked into, holes behind die-offs) fills from the other side
+  if (fillVoids) {
+    stack(lines.slice(), (l) => (l.sides.length > 1 ? [] : [-l.sides[0]]))
+    // pass 3: heal the channels that die-offs leave down a stack (only empty stretches take new offsets)
+    stack(lines.slice(), (l) => l.sides)
+  }
+
+  // ---------------------------------------------------------------- 4 late cracks: steeper cracked-ice set
+  // Each crack draws its own angle from tilt ± [steepness min, max] (either sign) and wobbles within ± wobble.
+  // It grows both ways from a random point, or one way when branching off an earlier late crack, and stops
+  // at the frame or another late crack.
+  const late: { id: number; pts: Pt[] }[] = []
+  {
+    const sMin = Math.min(steepMin, steepMax) * RAD, sMax = Math.max(steepMin, steepMax) * RAD, wb = wob4 * RAD
+    let id = 1, tries = 0
+    while (late.length < n4 && tries++ < n4 * 8) {
+      const base = tilt * RAD + (s.random() < 0.5 ? -1 : 1) * s.random(sMin, sMax)
+      const lo4 = base - wb, hi4 = base + wb
+      let pts: Pt[]
+      if (late.length && s.random() < branch4) {
+        const par = s.pick(late)
+        if (par.pts.length < 8) continue
+        const k = Math.floor(s.random(0.1, 0.9) * par.pts.length)
+        pts = grow(ids4, par.pts[k][0], par.pts[k][1], base, s.random() < 0.5 ? -1 : 1, Infinity, kinkRate, par.id, 4, lo4, hi4)
+      } else {
+        const x = s.random(0.05, 0.95) * W, y = s.random(0.05, 0.95) * H
+        if (ids4[cellOf(x, y)] !== 0) continue
+        const r = grow(ids4, x, y, base, 1, Infinity, kinkRate, -1, 0, lo4, hi4)
+        const l = grow(ids4, x, y, base, -1, Infinity, kinkRate, -1, 0, lo4, hi4)
+        pts = l.reverse().concat(r.slice(1))
+      }
+      if (pathLength(pts) < 5) continue
+      mark(ids4, pts, id, rLine)
+      late.push({ id: id++, pts })
+    }
+  }
+
+  // ---------------------------------------------------------------- distance fields and cells
+  const frame = new Uint8Array(GN)
+  for (let i = 0; i < gw; i++) { frame[i] = 1; frame[(gh - 1) * gw + i] = 1 }
+  for (let j = 0; j < gh; j++) { frame[j * gw] = 1; frame[j * gw + gw - 1] = 1 }
+  const dH = chamfer(gw, gh, (k) => ids[k] !== 0 || frame[k] === 1, res)
+  const d4 = late.length ? chamfer(gw, gh, (k) => ids4[k] !== 0, res) : null
+  const cut4 = Math.max(gap4 / 2, res)
+  const label = new Int32Array(GN).fill(0)
+  if (d4) {
+    label.fill(-2)
+    let nl = 0
+    const q = new Int32Array(GN)
+    for (let k0 = 0; k0 < GN; k0++) {
+      if (label[k0] !== -2) continue
+      if (d4[k0] < cut4) { label[k0] = -1; continue }
+      let h = 0, t = 0
+      q[t++] = k0; label[k0] = nl
+      while (h < t) {
+        const k = q[h++], i = k % gw
+        const nb = [i > 0 ? k - 1 : -1, i < gw - 1 ? k + 1 : -1, k - gw, k + gw]
+        for (const m of nb) {
+          if (m < 0 || m >= GN || label[m] !== -2) continue
+          if (d4[m] < cut4) { label[m] = -1; continue }
+          label[m] = nl; q[t++] = m
+        }
+      }
+      nl++
+    }
+  }
+  const at = (G: Float32Array | Int32Array, x: number, y: number) => G[cellOf(x, y)]
+
+  // ---------------------------------------------------------------- ticks
+  const byId = new Map(lines.map((l) => [l.id, l]))
+  const attrs = new Map<string, Attr>()
+  const pickCol = (avoid: number) => {
+    for (let t = 0; t < 6; t++) {
+      const c = accIdx.length && s.random() < accShare ? s.pick(accIdx) : s.pick(famIdx)
+      if (c !== avoid) return c
+    }
+    return s.pick(famIdx)
+  }
+  const attrOf = (lineId: number, side: number, lab: number): Attr => {
+    const key = `${lineId}:${side}:${lab}`
+    let a = attrs.get(key)
+    if (!a) {
+      const par = byId.get(lineId)?.parent ?? 0
+      const pa = attrs.get(`${par}:${side}:${lab}`)
+      a = { col: pickCol(pa ? pa.col : -1), w: s.pick(widths), lean: s.random(-leanMax, leanMax) * RAD, sp: tickSp * (1 + tickSpVar * s.random(-1, 1)) }
+      attrs.set(key, a)
+    }
+    return a
+  }
+  interface Tick { a: Pt; b: Pt; col: number; w: number; key: number }
+  const ticks: Tick[] = []
+  const stepM = res * 0.7
+  const maxStrip = sp * (1 + spVar) * 1.2 + 2 * gap
+  /** March from p along angle th while clear of lines; stops at a line, the frame, a late crack or maxLen. */
+  const march = (x: number, y: number, th: number, maxLen: number): { pts: Pt[]; end: 'line' | 'crack' | 'len' } => {
+    const cx = Math.cos(th) * stepM, cy = Math.sin(th) * stepM
+    const pts: Pt[] = [[x, y]]
+    let L = 0
+    const lab0 = label[cellOf(x, y)]
+    while (L < maxLen) {
+      x += cx; y += cy; L += stepM
+      if (x < 0 || x > W || y < 0 || y > H || at(dH, x, y) < gap) return { pts, end: 'line' }
+      const lb = label[cellOf(x, y)]
+      if (lb !== lab0) return { pts, end: 'crack' }
+      pts.push([x, y])
+    }
+    return { pts, end: 'len' }
+  }
+  for (const ln of lines) {
+    const P = resample(ln.pts, 0.1)
+    if (P.length < 3) continue
+    for (const side of ln.sides) {
+      let t = s.random(0, tickSp)
+      while (t < P.length * 0.1) {
+        const k = Math.min(P.length - 1, Math.round(t / 0.1))
+        const [bx, by] = P[k]
+        const lab = label[cellOf(bx, by)]
+        let a0 = attrOf(ln.id, side, Math.max(lab, 0))
+        if (lab === -1) { t += a0.sp; continue } // base inside a late crack gap
+        t += a0.sp * (1 + tickJit * s.random(-1, 1))
+        // leave the strip line by the gap
+        const ta = localAngle(P, k)
+        const nAng = ta + (side > 0 ? Math.PI / 2 : -Math.PI / 2)
+        const baseAng = perp ? nAng : side > 0 ? Math.PI / 2 : -Math.PI / 2
+        let th = baseAng + a0.lean + angJit * RAD * s.gauss()
+        let x = bx, y = by, lifted = false
+        for (let q = 0; q < 200; q++) {
+          if (at(dH, x, y) >= gap && q * stepM > res) { lifted = true; break }
+          x += Math.cos(th) * stepM; y += Math.sin(th) * stepM
+          if (x < 0 || x > W || y < 0 || y > H) break
+        }
+        if (!lifted) continue
+        // march across the strip; a late crack splits the tick and the far part takes that cell's attributes
+        const pieces: { pts: Pt[]; at: Attr }[] = []
+        let budget = maxStrip, curA = a0, guard = 0
+        while (budget > stepM && guard++ < 6) {
+          const m = march(x, y, th, budget)
+          budget -= pathLength(m.pts)
+          if (m.pts.length > 1) pieces.push({ pts: m.pts, at: curA })
+          if (m.end !== 'crack') break
+          // cross the gap along the same heading
+          let [cx, cy] = m.pts[m.pts.length - 1], crossed = false
+          for (let q = 0; q < 400; q++) {
+            cx += Math.cos(th) * stepM; cy += Math.sin(th) * stepM; budget -= stepM
+            if (cx < 0 || cx > W || cy < 0 || cy > H || at(dH, cx, cy) < gap || budget <= 0) break
+            if (label[cellOf(cx, cy)] >= 0) { crossed = true; break }
+          }
+          if (!crossed) break
+          const na = attrOf(ln.id, side, label[cellOf(cx, cy)])
+          th += na.lean - curA.lean
+          curA = na; x = cx; y = cy
+        }
+        // trim to a random window along the march (60-100 % of the strip by default)
+        const total = pieces.reduce((a, p) => a + pathLength(p.pts), 0)
+        if (total < 0.3) continue
+        const f = s.random(lenMin, 1), off = s.random(0, (1 - f) * total)
+        let acc = 0
+        for (const pc of pieces) {
+          const L = pathLength(pc.pts), s0 = Math.max(off - acc, 0), s1 = Math.min(off + f * total - acc, L)
+          acc += L
+          if (s1 - s0 < 0.3) continue
+          const a = pointAt(pc.pts, s0), b = pointAt(pc.pts, s1)
+          ticks.push({ a, b, col: pc.at.col, w: perTick ? s.pick(widths) : pc.at.w, key: bx / W })
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- output
+  const off: Pt = [B.x, B.y]
+  const tr = (p: Pt): Pt => [p[0] + off[0], p[1] + off[1]]
+  if (showT) {
+    const groups = new Map<string, { col: number; w: number; paths: Pt[][] }>()
+    for (const t of ticks) {
+      const w = passes ? passPen : t.w
+      const g = `${t.col}|${w}`
+      if (!groups.has(g)) groups.set(g, { col: t.col, w, paths: [] })
+      const pathsOut = groups.get(g)!.paths
+      if (passes) {
+        const k = Math.max(1, Math.round(t.w / passPen))
+        const dx = t.b[0] - t.a[0], dy = t.b[1] - t.a[1], l = Math.hypot(dx, dy) || 1
+        const px = -dy / l, py = dx / l
+        for (let q = 0; q < k; q++) {
+          const o = (q - (k - 1) / 2) * passPen * 0.85
+          const a: Pt = [t.a[0] + px * o, t.a[1] + py * o], b: Pt = [t.b[0] + px * o, t.b[1] + py * o]
+          pathsOut.push(q % 2 ? [tr(b), tr(a)] : [tr(a), tr(b)])
+        }
+      } else pathsOut.push([tr(t.a), tr(t.b)])
+    }
+    const order = [...groups.values()].sort((a, b) => palL[b.col] - palL[a.col] || a.w - b.w)
+    for (const g of order) {
+      const name = passes ? `${tags[g.col]}` : `${tags[g.col]} · ${g.w.toFixed(2)} mm`
+      s.layer(name, { color: pal[g.col], width: g.w }).add(g.paths)
+    }
+  }
+  const helper = (name: string, color: string, ps: Pt[][]) => { if (ps.length) s.layer(name, { color, width: 0.25 }).add(ps.map((p) => p.map(tr))) }
+  if (show3) helper('Helper · 3 offsets', '#d0453a', lines.filter((l) => l.order === 3).map((l) => l.pts))
+  if (show2) helper('Helper · 2 fragments', '#2f55d4', lines.filter((l) => l.order === 2).map((l) => l.pts))
+  if (show1) helper('Helper · 1 cracks', '#1c1b19', lines.filter((l) => l.order === 1).map((l) => l.pts))
+  if (show4) helper('Helper · 4 late cracks', '#8a8a8a', late.map((c) => c.pts))
+
+  const tickLen = ticks.reduce((a, t) => a + Math.hypot(t.b[0] - t.a[0], t.b[1] - t.a[1]), 0)
+  s.log(`${lines.filter((l) => l.order === 1).length} cracks, ${lines.filter((l) => l.order === 2).length} fragments, ${lines.filter((l) => l.order === 3).length} offsets, ${late.length} late cracks`)
+  s.log(`${ticks.length} ticks, ${(tickLen / 1000).toFixed(1)} m, ${s.layers.size} layers, ${Date.now() - t0} ms`)
+  s.log(`Palette: ${pal.map((c, i) => `${tags[i]} ${c}`).join(', ')}`)
+})
+
+// ==================================================================== helpers
+function rng(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function shuffle<T>(a: T[], r: () => number): void {
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [a[i], a[j]] = [a[j], a[i]] }
+}
+
+function pathLength(p: Pt[]): number {
+  let L = 0
+  for (let i = 1; i < p.length; i++) L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1])
+  return L
+}
+
+function pointAt(p: Pt[], d: number): Pt {
+  for (let i = 1; i < p.length; i++) {
+    const l = Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1])
+    if (d <= l) { const t = l ? d / l : 0; return [p[i - 1][0] + (p[i][0] - p[i - 1][0]) * t, p[i - 1][1] + (p[i][1] - p[i - 1][1]) * t] }
+    d -= l
+  }
+  return p[p.length - 1]
+}
+
+function resample(p: Pt[], spacing: number): Pt[] {
+  const out: Pt[] = [p[0]]
+  let carry = 0
+  for (let i = 1; i < p.length; i++) {
+    const [x0, y0] = p[i - 1], [x1, y1] = p[i]
+    const d = Math.hypot(x1 - x0, y1 - y0)
+    let t = spacing - carry
+    while (t <= d) { out.push([x0 + ((x1 - x0) * t) / d, y0 + ((y1 - y0) * t) / d]); t += spacing }
+    carry = d - (t - spacing)
+  }
+  return out
+}
+
+/** Light moving-average smoothing, ends kept. */
+function smooth(p: Pt[]): Pt[] {
+  if (p.length < 5) return p
+  const out: Pt[] = [p[0]]
+  for (let i = 1; i < p.length - 1; i++) {
+    const a = p[Math.max(0, i - 2)], b = p[i - 1], c = p[i], d = p[i + 1], e = p[Math.min(p.length - 1, i + 2)]
+    out.push([(a[0] + b[0] + c[0] + d[0] + e[0]) / 5, (a[1] + b[1] + c[1] + d[1] + e[1]) / 5])
+  }
+  out.push(p[p.length - 1])
+  return out
+}
+
+/** Chamfer (3-4) distance in mm from cells where src(k) is true. */
+function chamfer(w: number, h: number, src: (k: number) => boolean, res: number): Float32Array {
+  const INF = 1e9, d = new Float32Array(w * h)
+  for (let k = 0; k < w * h; k++) d[k] = src(k) ? 0 : INF
+  for (let j = 0; j < h; j++)
+    for (let i = 0; i < w; i++) {
+      const k = j * w + i
+      let v = d[k]
+      if (i > 0) v = Math.min(v, d[k - 1] + 3)
+      if (j > 0) {
+        v = Math.min(v, d[k - w] + 3)
+        if (i > 0) v = Math.min(v, d[k - w - 1] + 4)
+        if (i < w - 1) v = Math.min(v, d[k - w + 1] + 4)
+      }
+      d[k] = v
+    }
+  for (let j = h - 1; j >= 0; j--)
+    for (let i = w - 1; i >= 0; i--) {
+      const k = j * w + i
+      let v = d[k]
+      if (i < w - 1) v = Math.min(v, d[k + 1] + 3)
+      if (j < h - 1) {
+        v = Math.min(v, d[k + w] + 3)
+        if (i < w - 1) v = Math.min(v, d[k + w + 1] + 4)
+        if (i > 0) v = Math.min(v, d[k + w - 1] + 4)
+      }
+      d[k] = v
+    }
+  for (let k = 0; k < w * h; k++) d[k] = (d[k] / 3) * res
+  return d
+}
+
+/** OKLCH to sRGB hex, chroma reduced until in gamut. */
+function oklchHex(L: number, C: number, hDeg: number): string {
+  const h = (hDeg * Math.PI) / 180
+  for (let c = C; c >= 0; c -= 0.005) {
+    const a = c * Math.cos(h), b = c * Math.sin(h)
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * b
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * b
+    const s_ = L - 0.0894841775 * a - 1.291485548 * b
+    const l = l_ ** 3, m = m_ ** 3, s = s_ ** 3
+    const rgb = [
+      4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+      -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+    ]
+    if (rgb.every((v) => v >= -0.001 && v <= 1.001) || c < 0.005)
+      return '#' + rgb.map((v) => {
+        v = Math.min(1, Math.max(0, v))
+        const g = v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055
+        return Math.round(g * 255).toString(16).padStart(2, '0')
+      }).join('')
+  }
+  return '#808080'
+}

@@ -131,6 +131,7 @@ exportBtn.onclick = () => {
 };
 
 // ------------------------------------------------------------------ projects gallery and studio
+let needsFit = false;
 let mode: "gallery" | "studio" = localStorage.getItem("appls.mode") === "gallery" ? "gallery" : "studio";
 function setMode(m: "gallery" | "studio") {
   if (m === "gallery" && playing) pause();
@@ -143,7 +144,7 @@ function setMode(m: "gallery" | "studio") {
   workEl.style.display = m === "studio" ? "" : "none";
   galleryEl.style.display = m === "gallery" ? "" : "none";
   if (m === "gallery") showGallery();
-  else { resizeCanvas(); requestDraw(); }
+  else { resizeCanvas(); if (needsFit) { needsFit = false; fit(); } requestDraw(); }
 }
 async function showGallery() {
   // make sure the open project's latest thumbnail and name are in the gallery
@@ -1064,7 +1065,8 @@ async function loadProject(p: Project, keepView = false) {
   renderInspector();
   statusEl.textContent = `Saved · ${navigator.onLine ? "online" : "offline"}`;
   resizeCanvas();
-  if (!keepView) fit();
+  // the studio may be hidden behind the gallery: fit once it is visible
+  if (!keepView) { if (workEl.style.display === "none") needsFit = true; else fit(); }
   await loadAssets();
   await run();
   renderInspector();

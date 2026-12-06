@@ -86,13 +86,13 @@ export function openSync(o: { sync: () => Promise<string>; done: () => void }) {
   const cfg = getConfig();
   const token = h("input", { class: "field mono", type: "password", placeholder: "github_pat_…", value: cfg?.token ?? "", autocomplete: "off", style: "width:100%;font-size:12px" }) as HTMLInputElement;
   const repo = h("input", { class: "field mono", value: cfg?.repo ?? "wojtkiewicz-michal/appls-projects", style: "width:100%;font-size:12px" }) as HTMLInputElement;
-  const msg = h("span", { class: "muted", style: "font-size:12px" }, cfg ? "Sync is on. Projects sync when saved and when the app opens." : "Off. Projects stay on this device only.");
+  const msg = h("span", { class: "muted", style: "font-size:12px" }, cfg ? "Sync is on. Press Sync in the header to send and receive." : "Off. Projects stay on this device only.");
   const saveCfg = h("button", { class: "btn small" }, "Save and test");
   saveCfg.onclick = async () => {
     if (!token.value.trim()) { setConfig(null); msg.textContent = "Sync turned off."; return; }
     const c = { token: token.value.trim(), repo: repo.value.trim(), branch: "main" };
     msg.textContent = "Testing…";
-    try { await testConfig(c); setConfig(c); msg.textContent = "Connected. Sync is on."; }
+    try { await testConfig(c); setConfig(c); msg.textContent = "Connected. Sync is on: press Sync in the header to send and receive."; o.done(); }
     catch (e) { msg.textContent = `Could not connect: ${(e as Error).message}`; }
   };
   const now = h("button", { class: "btn small" }, "Sync now");

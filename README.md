@@ -50,6 +50,17 @@ export default sketch({ layers: { Ink: { color: '#1c1b19', width: 0.3 } } }, (s)
 - `list` (Grasshopper-style): range, divide, series, remap, longest, shortest, cross
 - `field.angle(noise, { scale, curl, octaves })`, `trace.line(...)`, `trace.even(field, bounds, { separation, minSeparation, step })`. `separation` can be a number or a function `(x, y) => mm` for variable density.
 
+## Artwork templates
+
+New project offers the starters (Flow field, Grid and hatch, Rings, Image: flow lines, SVG, data and text, Blank) and the artworks: Scribble pen (image) (add an image in Assets), Cracked strata, Murmuration, Komorebi (motion).
+
+## GitHub sync: one-time set-up
+
+1. On GitHub create a private repository `appls-projects` (an empty one is fine; the app adds a README on first sync).
+2. Settings › Developer settings › Personal access tokens › Fine-grained tokens › Generate: only `appls-projects`, Repository permissions › Contents: Read and write.
+3. In the app: Projects › GitHub settings: repository `wojtkiewicz-michal/appls-projects`, paste the token, Save and test. Do this on each device (the token stays on the device).
+4. Press Sync in the header: first on the device with most of the work, then on the other.
+
 ## Assets (images, SVG, data, fonts)
 
 Each project has its own Assets (inspector › Assets › Add, or drag files onto the window). Supported: JPEG, PNG, WebP, HEIC (iPad), SVG, CSV/TSV, JSON, TXT. Assets are stored on the device and synced to GitHub in `projects/<name>/assets/`.

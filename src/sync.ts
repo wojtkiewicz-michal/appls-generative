@@ -160,7 +160,21 @@ interface RemoteFolder {
 
 type Entry = { path: string; mode: "100644"; type: "blob"; sha: string | null };
 
+/** A new repo created without a README has no branch yet: give it a first commit so sync can start. */
+async function ensureBranch(c: SyncConfig): Promise<void> {
+  try {
+    await api(c, `/git/ref/heads/${c.branch}`);
+  } catch (e) {
+    const m = (e as Error).message;
+    if (!/GitHub (404|409)/.test(m)) throw e;
+    // 409: repo is empty. 404: branch missing (or repo not found: the PUT below then fails with a clear message)
+    const readme = "# APPLS projects\n\nProjects synced by the APPLS app: one folder per project in projects/.\n";
+    await api(c, "/contents/README.md", { method: "PUT", body: JSON.stringify({ message: "Start APPLS projects", content: b64(enc.encode(readme)), branch: c.branch }) });
+  }
+}
+
 export async function syncAll(c: SyncConfig): Promise<SyncReport> {
+  await ensureBranch(c);
   for (let attempt = 0; ; attempt++) {
     try {
       return await syncOnce(c);
@@ -508,6 +522,14 @@ async function syncOnce(c: SyncConfig): Promise<SyncReport> {
 }
 
 export async function testConfig(c: SyncConfig): Promise<string> {
-  await api(c, `/git/ref/heads/${c.branch}`);
+  try {
+    await api(c, "");
+  } catch (e) {
+    const m = (e as Error).message;
+    if (/GitHub 404/.test(m)) throw new Error(`Repository ${c.repo} not found, or the token cannot see it (check the token's repository access)`);
+    if (/GitHub 401/.test(m)) throw new Error("The token was not accepted (check it was copied in full and has not expired)");
+    throw e;
+  }
+  await ensureBranch(c);
   return "Connected";
 }

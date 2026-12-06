@@ -1,0 +1,623 @@
+// Scribble pen · redraws an image with continuous curves: the darker the area, the more line it gets.
+// Two modes on the same ink budget:
+//   scribble: a pen that wanders, loops or meanders locally and keeps returning to unfinished darks
+//   reach:    long Bézier strokes chosen by how much unfinished dark they cross; darks build up from crossings
+// One continuous path per colour; the pen lifts only for jumps longer than 'Lift pen above'.
+// Add an image in Assets, then pick it below. Light pens are plotted first.
+import { sketch, param } from 'appls'
+
+type Pt = [number, number]
+type Bez = number[] // x0 y0 x1 y1 x2 y2 x3 y3
+
+const PENS = ['#141414', '#1f2a6b', '#2f55d4', '#6b4a2e', '#b07a45', '#2f6f6a', '#9a2f3a', '#5f5f5f', '#7a5fa8', '#d1a94a']
+
+export default sketch((s) => {
+  const t0 = Date.now()
+  // ---------------------------------------------------------------- parameters
+  const imageName = param('Image', '')
+  const reachMode = param('Reach mode (long strokes)', false)
+  const intensity = param('Intensity', 1.0, { min: 0.1, max: 3 })
+  const contrast = param('Contrast', 1.6, { min: 0.5, max: 4 })
+  const cell = param('Detail (cell size)', 2.5, { min: 1, max: 10, unit: 'mm' })
+  const penW = param('Pen width', 0.3, { min: 0.1, max: 1.5, unit: 'mm' })
+  const budgetM = param('Line budget', 150, { min: 5, max: 600, step: 5, unit: 'm' })
+  const liftDist = param('Lift pen above', 20, { min: 0, max: 150, step: 1, unit: 'mm' })
+
+  const nPens = param('Colours', 1, { min: 1, max: 10, step: 1 })
+  const byImage = param('Split colours by image colour', false)
+  const autoPalette = param('Palette from image', false)
+
+  const loopR = param('Scribble · loop size', 2, { min: 0, max: 15, unit: 'mm' })
+  const loopVar = param('Scribble · loop variation', 0.6, { min: 0, max: 1.5 })
+  const flipRate = param('Scribble · direction flips', 0.15, { min: 0, max: 1 })
+  const windDeg = param('Scribble · winding cap', 720, { min: 60, max: 1080, step: 10, unit: '°' })
+  const rMin = param('Scribble · min turn radius', 0.4, { min: 0.15, max: 20, unit: 'mm' })
+  const steer = param('Scribble · seek darks', 0.6, { min: 0, max: 1.5 })
+  const wander = param('Scribble · wander', 0.3, { min: 0, max: 1.5 })
+
+  const reach = param('Reach · stroke length', 45, { min: 5, max: 200, unit: 'mm' })
+  const reachVar = param('Reach · length variation', 0.6, { min: 0, max: 0.9 })
+  const nCand = param('Reach · candidates', 96, { min: 8, max: 300, step: 1 })
+  const turnDeg = param('Reach · max turn', 45, { min: 5, max: 120, step: 1, unit: '°' })
+  const bendDeg = param('Reach · end bend', 50, { min: 0, max: 120, step: 1, unit: '°' })
+  const overdrawW = param('Reach · avoid overdraw', 2, { min: 0, max: 6 })
+  const looseness = param('Reach · looseness', 0, { min: 0, max: 0.2, step: 0.005 })
+
+  const flowW = param('Follow contours', 0, { min: 0, max: 5 })
+  const flowSmooth = param('Contour smoothing', 6, { min: 1, max: 20, step: 1, unit: 'cells' })
+
+  const curveMode = param('Curve: 0 line, 1 interp., 2 Bézier', 2, { min: 0, max: 2, step: 1 })
+  const tol = param('Bézier tolerance', 0.15, { min: 0.02, max: 1, unit: 'mm' })
+
+  const pal: string[] = []
+  for (let i = 0; i < nPens; i++) pal.push(param(`Pen ${i + 1} colour`, PENS[i]))
+
+  // ---------------------------------------------------------------- tone grid
+  const img = s.image(imageName)
+  const A = img.bounds
+  const W = A.w, H = A.h
+  const gw = Math.max(4, Math.ceil(W / cell)), gh = Math.max(4, Math.ceil(H / cell))
+  const N = gw * gh
+  const soft = img.blur(cell * 0.5)
+  const lum = new Float64Array(N)
+  const rgb = new Float64Array(N * 3)
+  for (let j = 0; j < gh; j++)
+    for (let i = 0; i < gw; i++) {
+      const x = A.x + Math.min(W - 0.01, (i + 0.5) * cell), y = A.y + Math.min(H - 0.01, (j + 0.5) * cell)
+      const k = j * gw + i
+      lum[k] = soft.brightness(x, y)
+      const c = soft.rgb(x, y)
+      rgb[k * 3] = c[0]; rgb[k * 3 + 1] = c[1]; rgb[k * 3 + 2] = c[2]
+    }
+  const sorted = Float64Array.from(lum).sort()
+  const lo = sorted[Math.floor(N * 0.02)], hi = sorted[Math.floor(N * 0.98)]
+  const dark = new Float64Array(N)
+  const T = new Float64Array(N) // ink target, coverage units (1 = solid at this pen width)
+  for (let j = 0; j < gh; j++)
+    for (let i = 0; i < gw; i++) {
+      const k = j * gw + i
+      const d = Math.pow(1 - Math.min(1, Math.max(0, (lum[k] - lo) / (hi - lo + 1e-9))), contrast)
+      dark[k] = d
+      const cx = (i + 0.5) * cell, cy = (j + 0.5) * cell
+      const inside = cx > cell && cy > cell && cx < W - cell && cy < H - cell // ink the pen cannot reach would trap it
+      T[k] = inside ? intensity * d : 0
+    }
+
+  // ---------------------------------------------------------------- flow field (along tone contours)
+  const FC = new Float64Array(N), FS = new Float64Array(N)
+  if (flowW > 0) {
+    const jxx = new Float64Array(N), jyy = new Float64Array(N), jxy = new Float64Array(N)
+    const at = (i: number, j: number) => dark[Math.min(gh - 1, Math.max(0, j)) * gw + Math.min(gw - 1, Math.max(0, i))]
+    for (let j = 0; j < gh; j++)
+      for (let i = 0; i < gw; i++) {
+        const gx = at(i + 1, j - 1) + 2 * at(i + 1, j) + at(i + 1, j + 1) - at(i - 1, j - 1) - 2 * at(i - 1, j) - at(i - 1, j + 1)
+        const gy = at(i - 1, j + 1) + 2 * at(i, j + 1) + at(i + 1, j + 1) - at(i - 1, j - 1) - 2 * at(i, j - 1) - at(i + 1, j - 1)
+        const k = j * gw + i
+        jxx[k] = gx * gx; jyy[k] = gy * gy; jxy[k] = gx * gy
+      }
+    for (const g of [jxx, jyy, jxy]) boxBlur(g, gw, gh, flowSmooth)
+    for (let k = 0; k < N; k++) {
+      const a = 0.5 * Math.atan2(2 * jxy[k], jxx[k] - jyy[k]) + Math.PI / 2
+      FC[k] = Math.cos(2 * a); FS[k] = Math.sin(2 * a) // doubled angle: direction-free and safe to interpolate
+    }
+  }
+
+  // ---------------------------------------------------------------- palette and colour split
+  let colours = pal.slice()
+  if (autoPalette && nPens > 1) colours = kmeansPalette(rgb, dark, nPens, () => s.random())
+  const labs = colours.map((c) => lab(hexRgb(c)))
+  const lums = labs.map((l) => l[0])
+  const weights: Float64Array[] = colours.map(() => new Float64Array(N))
+  if (nPens === 1) weights[0].fill(1)
+  else if (byImage) {
+    for (let k = 0; k < N; k++) {
+      const L = lab([rgb[k * 3], rgb[k * 3 + 1], rgb[k * 3 + 2]])
+      const ds = labs.map((p) => (L[0] - p[0]) ** 2 + (L[1] - p[1]) ** 2 + (L[2] - p[2]) ** 2)
+      const m = Math.min(...ds)
+      let sum = 0
+      ds.forEach((d, p) => { const w = Math.exp(-(d - m) / 120); weights[p][k] = w; sum += w })
+      for (let p = 0; p < nPens; p++) weights[p][k] /= sum
+    }
+  } else {
+    // by tone: darkest pen takes the deepest tones, lighter pens spread wider
+    const rank = lums.map((_, i) => i).sort((a, b) => lums[a] - lums[b])
+    const sd = 0.55 / nPens
+    for (let k = 0; k < N; k++) {
+      let sum = 0
+      rank.forEach((p, r) => {
+        const c = 1 - (0.75 * r) / (nPens - 1)
+        const w = Math.exp(-((dark[k] - c) ** 2) / (2 * sd * sd)) + 1e-3
+        weights[p][k] = w; sum += w
+      })
+      for (let p = 0; p < nPens; p++) weights[p][k] /= sum
+    }
+  }
+
+  // ---------------------------------------------------------------- grid helpers
+  const bil = (G: Float64Array, x: number, y: number): number => {
+    let fx = x / cell - 0.5, fy = y / cell - 0.5
+    if (fx < 0) fx = 0; if (fy < 0) fy = 0
+    if (fx > gw - 1.001) fx = gw - 1.001; if (fy > gh - 1.001) fy = gh - 1.001
+    const i = fx | 0, j = fy | 0, ax = fx - i, ay = fy - j, k = j * gw + i
+    return G[k] * (1 - ax) * (1 - ay) + G[k + 1] * ax * (1 - ay) + G[k + gw] * (1 - ax) * ay + G[k + gw + 1] * ax * ay
+  }
+  let owed = 0 // running total of unfinished ink for the current pen
+  const take = (G: Float64Array, k: number, v: number) => {
+    const before = G[k] > 0 ? G[k] : 0
+    G[k] -= v
+    owed += (G[k] > 0 ? G[k] : 0) - before
+  }
+  const deposit = (G: Float64Array, x: number, y: number, v: number) => {
+    let fx = x / cell - 0.5, fy = y / cell - 0.5
+    if (fx < 0) fx = 0; if (fy < 0) fy = 0
+    if (fx > gw - 1.001) fx = gw - 1.001; if (fy > gh - 1.001) fy = gh - 1.001
+    const i = fx | 0, j = fy | 0, ax = fx - i, ay = fy - j, k = j * gw + i
+    take(G, k, v * (1 - ax) * (1 - ay)); take(G, k + 1, v * ax * (1 - ay))
+    take(G, k + gw, v * (1 - ax) * ay); take(G, k + gw + 1, v * ax * ay)
+  }
+  const flowAngle = (x: number, y: number) => 0.5 * Math.atan2(bil(FS, x, y), bil(FC, x, y))
+  const sumPos = (G: Float64Array) => { let t = 0; for (let k = 0; k < N; k++) if (G[k] > 0) t += G[k]; return t }
+  let gx = 0, gy = 0
+  // nearest cell still owed ink: search rings outwards from (x, y)
+  const nearestUnfinished = (G: Float64Array, x: number, y: number, thr: number): boolean => {
+    const ci = Math.min(gw - 1, Math.max(0, Math.floor(x / cell))), cj = Math.min(gh - 1, Math.max(0, Math.floor(y / cell)))
+    const rMax = Math.max(gw, gh)
+    let bd = Infinity
+    for (let r = 0; r <= rMax; r++) {
+      if (bd < ((r - 1) * cell) ** 2) break
+      for (let j = cj - r; j <= cj + r; j++) {
+        if (j < 0 || j >= gh) continue
+        const edge = j === cj - r || j === cj + r
+        for (let i = ci - r; i <= ci + r; i += edge ? 1 : 2 * r) {
+          if (i >= 0 && i < gw && G[j * gw + i] > thr) {
+            const cx = (i + 0.5) * cell, cy = (j + 0.5) * cell
+            const dd = (cx - x) ** 2 + (cy - y) ** 2
+            if (dd < bd) { bd = dd; gx = cx; gy = cy }
+          }
+          if (r === 0) break
+        }
+      }
+    }
+    return bd < Infinity
+  }
+  const wall = 0.5
+  const outside = (x: number, y: number) => x < wall || x > W - wall || y < wall || y > H - wall
+  const stopFrac = 0.04
+
+  // ---------------------------------------------------------------- scribble mode
+  function runScribble(R: Float64Array, x0: number, y0: number, th0: number, maxLen: number): Pt[][] {
+    const step = Math.min(0.5, cell / 6), look = 1.2 * cell
+    const subs: Pt[][] = []
+    let cur: Pt[] = [[x0, y0]]
+    let x = x0, y = y0, th = th0
+    const omMean = loopR > 0 ? 1 / loopR : 0
+    let sgn = 1, om = omMean
+    const maxTurn = step / rMin
+    const dep = (step * penW) / (cell * cell)
+    const K = 11, tau = 0.08
+    const scs = new Float64Array(K), offs = new Float64Array(K)
+    owed = sumPos(R)
+    const total0 = owed
+    const windMax = (windDeg * Math.PI) / 180, windLen = 3 * Math.max(loopR, cell)
+    let wind = 0, drawn = 0, n = 0
+    let travel = false, tgx = 0, tgy = 0, tSteps = 0, tLim = 0
+    let hx = x, hy = y
+    const maxSteps = (maxLen / step) * 2 + 1000
+    const move = () => {
+      x = Math.min(Math.max(x + Math.cos(th) * step, wall), W - wall)
+      y = Math.min(Math.max(y + Math.sin(th) * step, wall), H - wall)
+      deposit(R, x, y, dep)
+      cur.push([x, y]); drawn += step
+    }
+    const lift = (nx: number, ny: number) => {
+      if (cur.length > 1) subs.push(cur)
+      x = nx; y = ny; cur = [[x, y]]
+    }
+    while (drawn < maxLen && n < maxSteps) {
+      n++
+      let best = -1e9
+      for (let k = 0; k < K; k++) {
+        const off = -maxTurn + (2 * maxTurn * k) / (K - 1)
+        const a = th + off * 3, ca = Math.cos(a), sa = Math.sin(a)
+        let sc = 0
+        for (let q = 1; q <= 3; q++) {
+          const px = x + ca * look * q / 3, py = y + sa * look * q / 3
+          sc += outside(px, py) ? -1 : bil(R, px, py)
+        }
+        scs[k] = sc; offs[k] = off
+        if (sc > best) best = sc
+      }
+      let wsum = 0, acc = 0
+      for (let k = 0; k < K; k++) { const w = Math.exp((scs[k] - best) / tau); wsum += w; acc += w * offs[k] }
+      const here = bil(R, x, y)
+      let stuck = false
+      if (n % 600 === 0) {
+        if ((x - hx) ** 2 + (y - hy) ** 2 < (2 * rMin) ** 2 && here < 0.05) stuck = true
+        hx = x; hy = y
+      }
+      // ---- nothing left here: lift for long jumps, otherwise a smooth steered transit
+      if (!travel && ((best / 3 < 0.02 && here < 0.02) || stuck)) {
+        if (n % 4 === 0 && owed < stopFrac * total0) break
+        if (!nearestUnfinished(R, x, y, 0.08)) break
+        const dist = Math.hypot(gx - x, gy - y)
+        if (dist > liftDist) { lift(gx, gy); th = s.random(0, Math.PI * 2); wind = 0; continue }
+        travel = true; tgx = gx; tgy = gy; tSteps = 0; tLim = (1.5 * dist + Math.PI * rMin) / step
+      }
+      if (travel) {
+        tSteps++
+        if ((x - tgx) ** 2 + (y - tgy) ** 2 < cell * cell || here > 0.05) travel = false
+        else if (tSteps > tLim) { travel = false; lift(tgx, tgy); continue } // would orbit: lift instead
+        else {
+          const goal = Math.atan2(tgy - y, tgx - x)
+          let dth = 0.25 * (((goal - th + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI) + 0.4 * maxTurn * s.gauss()
+          dth = Math.max(-0.7 * maxTurn, Math.min(0.7 * maxTurn, dth))
+          th += dth; move(); wind = 0
+          continue
+        }
+      }
+      // ---- curl: loops or meanders
+      if (omMean > 0) {
+        if (s.random() < flipRate * step) sgn = -sgn
+        om += (sgn * omMean - om) * 0.15 + loopVar * omMean * s.gauss() * 0.4
+      } else om = 0
+      let dth = (steer * acc) / wsum + om * step + wander * s.gauss() * Math.sqrt(step) * 0.3
+      if (flowW > 0) {
+        const df = (((flowAngle(x, y) - th + Math.PI / 2) % Math.PI) + Math.PI) % Math.PI - Math.PI / 2
+        dth += (flowW * df * step) / Math.max(look * 0.3, step)
+      }
+      // ---- winding cap: past it the line must bend back (no closed circles)
+      wind = wind * (1 - step / windLen) + dth
+      if (wind > windMax && dth > 0) { dth = -0.3 * maxTurn; sgn = -1; om = -Math.abs(om) }
+      else if (wind < -windMax && dth < 0) { dth = 0.3 * maxTurn; sgn = 1; om = Math.abs(om) }
+      // ---- soft walls
+      const wd = Math.min(x - wall, W - wall - x, y - wall, H - wall - y)
+      if (wd < 1.5 * rMin + look) {
+        const inward = Math.atan2(H / 2 - y, W / 2 - x)
+        const di = (((inward - th - dth + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI
+        if (Math.cos(di) < 0.3) dth += Math.sign(di) * maxTurn * (1 - wd / (1.5 * rMin + look))
+      }
+      th += Math.max(-maxTurn, Math.min(maxTurn, dth))
+      move()
+      if (n % 4000 === 0 && owed < stopFrac * total0) break
+    }
+    if (cur.length > 1) subs.push(cur)
+    return subs
+  }
+
+  // ---------------------------------------------------------------- reach mode
+  function runReach(R: Float64Array, x0: number, y0: number, th0: number, maxLen: number): Bez[][] {
+    const turn = (turnDeg * Math.PI) / 180, bend = (bendDeg * Math.PI) / 180, handle = 0.4
+    const evalStep = Math.max(cell / 2, 0.5), depStep = 0.5
+    const dep = (depStep * penW) / (cell * cell)
+    owed = sumPos(R)
+    const total0 = owed
+    const C = new Float64Array(nCand * 8), sc = new Float64Array(nCand)
+    const subs: Bez[][] = []
+    let cur: Bez[] = []
+    let x = x0, y = y0, th = th0, drawn = 0, shrink = 1, fails = 0, segs = 0
+    const rFloor = Math.max(0.3 * reach, 3 * cell, 6) / reach
+    while (drawn < maxLen) {
+      let best = -1e9
+      for (let k = 0; k < nCand; k++) {
+        const a = th + s.random(-turn, turn)
+        const L = reach * shrink * (1 + reachVar * s.random(-1, 1))
+        const p3x = x + Math.cos(a) * L, p3y = y + Math.sin(a) * L
+        const e = a + s.random(-bend, bend), h = L * handle
+        const p1x = x + Math.cos(th) * h, p1y = y + Math.sin(th) * h
+        const p2x = p3x - Math.cos(e) * h, p2y = p3y - Math.sin(e) * h
+        const m = Math.max(4, Math.floor(L / evalStep))
+        let tot = 0, al = 0, bad = false
+        for (let q = 1; q <= m; q++) {
+          const t = q / m, u = 1 - t
+          const b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t
+          const bx = b0 * x + b1 * p1x + b2 * p2x + b3 * p3x, by = b0 * y + b1 * p1y + b2 * p2y + b3 * p3y
+          if (outside(bx, by)) { bad = true; break }
+          const r = bil(R, bx, by)
+          tot += r > 0 ? r : r * overdrawW
+          if (flowW > 0) {
+            const dx = 3 * (u * u * (p1x - x) + 2 * u * t * (p2x - p1x) + t * t * (p3x - p2x))
+            const dy = 3 * (u * u * (p1y - y) + 2 * u * t * (p2y - p1y) + t * t * (p3y - p2y))
+            // cos² of the angle to the contour, from doubled angles (no trig)
+            const fc = bil(FC, bx, by), fs = bil(FS, bx, by), fl = Math.sqrt(fc * fc + fs * fs) + 1e-9
+            const dd = dx * dx + dy * dy + 1e-9
+            al += 0.5 * (1 + ((dx * dx - dy * dy) * fc + 2 * dx * dy * fs) / (dd * fl))
+          }
+        }
+        if (flowW > 0 && !bad) tot += flowW * 0.15 * (al - m) // penalty for cutting across the contours
+        const v = bad ? -1e6 : tot / m
+        sc[k] = v
+        const o8 = k * 8
+        C[o8] = p1x; C[o8 + 1] = p1y; C[o8 + 2] = p2x; C[o8 + 3] = p2y; C[o8 + 4] = p3x; C[o8 + 5] = p3y; C[o8 + 6] = e; C[o8 + 7] = L
+        if (v > best) best = v
+      }
+      if (best < 0.03) {
+        // nothing worth drawing from here: lift, restart where ink is owed, shorten strokes for small leftovers
+        if (owed < stopFrac * total0) break
+        if (!nearestUnfinished(R, s.random(wall, W - wall), s.random(wall, H - wall), 0.06)) break
+        if (++fails > 400) break
+        shrink = Math.max(shrink * 0.7, rFloor)
+        if (cur.length) subs.push(cur)
+        cur = []
+        x = gx; y = gy; th = s.random(0, Math.PI * 2)
+        continue
+      }
+      fails = 0
+      shrink = Math.min(1, shrink * 1.05)
+      let pick = 0
+      if (looseness <= 0) { for (let k = 1; k < nCand; k++) if (sc[k] > sc[pick]) pick = k }
+      else {
+        let wsum = 0
+        for (let k = 0; k < nCand; k++) { sc[k] = sc[k] > -1e5 ? Math.exp((sc[k] - best) / looseness) : 0; wsum += sc[k] }
+        let r = s.random() * wsum
+        for (let k = 0; k < nCand; k++) { r -= sc[k]; if (r <= 0) { pick = k; break } }
+      }
+      const o = pick * 8
+      const [p1x, p1y, p2x, p2y, p3x, p3y, e, L] = C.subarray(o, o + 8)
+      const m = Math.max(4, Math.floor((L * 1.2) / depStep))
+      for (let q = 1; q <= m; q++) {
+        const t = q / m, u = 1 - t
+        const b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t
+        deposit(R, b0 * x + b1 * p1x + b2 * p2x + b3 * p3x, b0 * y + b1 * p1y + b2 * p2y + b3 * p3y, (dep * L * 1.2) / (m * depStep))
+      }
+      cur.push([x, y, p1x, p1y, p2x, p2y, p3x, p3y])
+      drawn += L * 1.1; segs++
+      x = p3x; y = p3y; th = e
+      if (segs % 50 === 0 && owed < stopFrac * total0) break
+    }
+    if (cur.length) subs.push(cur)
+    // drop stubs: they read as dashes, not curves
+    return subs.filter((sub) => sub.reduce((a, b) => a + Math.hypot(b[6] - b[0], b[7] - b[1]), 0) >= 8)
+  }
+
+  // ---------------------------------------------------------------- run every pen, light first
+  const order = colours.map((_, i) => i).sort((a, b) => lums[b] - lums[a])
+  let totalLen = 0, lifts = 0
+  order.forEach((p, rank) => {
+    const R = new Float64Array(N)
+    for (let k = 0; k < N; k++) R[k] = T[k] * weights[p][k]
+    // start where this pen owes the most ink
+    let bk = 0
+    for (let k = 1; k < N; k++) if (R[k] > R[bk]) bk = k
+    const x0 = ((bk % gw) + 0.5) * cell, y0 = (Math.floor(bk / gw) + 0.5) * cell
+    const maxLen = (budgetM * 1000) / nPens
+    let paths: Pt[][]
+    if (reachMode) paths = runReach(R, x0, y0, s.random(0, Math.PI * 2), maxLen).map(flattenBeziers)
+    else {
+      const raw = runScribble(R, x0, y0, s.random(0, Math.PI * 2), maxLen)
+      paths = raw.map((p) =>
+        curveMode >= 2 ? flattenBeziers(fitBezier(resample(p, 0.4), tol))
+          : curveMode >= 1 ? flattenBeziers(catmullRom(resample(p, 1.5)))
+            : simplify(p, 0.03))
+    }
+    const layer = s.layer(`Pen ${rank + 1}`, { color: colours[p], width: penW })
+    for (const path of paths) {
+      if (path.length < 2) continue
+      layer.add(path.map(([px, py]) => [A.x + px, A.y + py] as Pt))
+      totalLen += pathLength(path); lifts++
+    }
+  })
+  s.log(`${(totalLen / 1000).toFixed(1)} m of line, ${lifts} pen-down strokes, ${Date.now() - t0} ms`)
+})
+
+// ==================================================================== curves
+function pathLength(p: Pt[]): number {
+  let L = 0
+  for (let i = 1; i < p.length; i++) L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1])
+  return L
+}
+
+function resample(p: Pt[], spacing: number): Pt[] {
+  const out: Pt[] = [p[0]]
+  let carry = 0
+  for (let i = 1; i < p.length; i++) {
+    const [x0, y0] = p[i - 1], [x1, y1] = p[i]
+    const d = Math.hypot(x1 - x0, y1 - y0)
+    let t = spacing - carry
+    while (t <= d) { out.push([x0 + ((x1 - x0) * t) / d, y0 + ((y1 - y0) * t) / d]); t += spacing }
+    carry = d - (t - spacing)
+  }
+  const last = p[p.length - 1]
+  if (Math.hypot(out[out.length - 1][0] - last[0], out[out.length - 1][1] - last[1]) > 1e-6) out.push(last)
+  return out
+}
+
+function simplify(p: Pt[], tol: number): Pt[] {
+  if (p.length < 3) return p
+  const keep = new Uint8Array(p.length)
+  keep[0] = keep[p.length - 1] = 1
+  const st: [number, number][] = [[0, p.length - 1]]
+  while (st.length) {
+    const [a, b] = st.pop()!
+    const dx = p[b][0] - p[a][0], dy = p[b][1] - p[a][1], L = Math.hypot(dx, dy)
+    let best = -1, bi = -1
+    for (let i = a + 1; i < b; i++) {
+      const d = L < 1e-6 ? Math.hypot(p[i][0] - p[a][0], p[i][1] - p[a][1]) : Math.abs(dx * (p[i][1] - p[a][1]) - dy * (p[i][0] - p[a][0])) / L
+      if (d > best) { best = d; bi = i }
+    }
+    if (best > tol) { keep[bi] = 1; st.push([a, bi], [bi, b]) }
+  }
+  return p.filter((_, i) => keep[i])
+}
+
+/** Uniform Catmull-Rom through the points, as exact cubic Béziers. */
+function catmullRom(P: Pt[]): Bez[] {
+  if (P.length < 3) return [[P[0][0], P[0][1], P[0][0], P[0][1], P[P.length - 1][0], P[P.length - 1][1], P[P.length - 1][0], P[P.length - 1][1]]]
+  const Q = [[2 * P[0][0] - P[1][0], 2 * P[0][1] - P[1][1]], ...P, [2 * P[P.length - 1][0] - P[P.length - 2][0], 2 * P[P.length - 1][1] - P[P.length - 2][1]]]
+  const out: Bez[] = []
+  for (let i = 1; i < Q.length - 2; i++) {
+    const [p0, p1, p2, p3] = [Q[i - 1], Q[i], Q[i + 1], Q[i + 2]]
+    out.push([p1[0], p1[1], p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6, p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, p2[0], p2[1]])
+  }
+  return out
+}
+
+/** Cubic Béziers to a polyline at about 0.3 mm spacing (the app stores polylines). */
+function flattenBeziers(B: Bez[]): Pt[] {
+  if (!B.length) return []
+  const out: Pt[] = [[B[0][0], B[0][1]]]
+  for (const b of B) {
+    const L = Math.hypot(b[2] - b[0], b[3] - b[1]) + Math.hypot(b[4] - b[2], b[5] - b[3]) + Math.hypot(b[6] - b[4], b[7] - b[5])
+    const n = Math.max(2, Math.ceil(L / 0.3))
+    for (let q = 1; q <= n; q++) {
+      const t = q / n, u = 1 - t
+      const b0 = u * u * u, b1 = 3 * u * u * t, b2 = 3 * u * t * t, b3 = t * t * t
+      out.push([b0 * b[0] + b1 * b[2] + b2 * b[4] + b3 * b[6], b0 * b[1] + b1 * b[3] + b2 * b[5] + b3 * b[7]])
+    }
+  }
+  return out
+}
+
+/** Schneider (Graphics Gems, 1990): fit cubic Béziers to a polyline within a tolerance in mm. */
+function fitBezier(P: Pt[], tol: number): Bez[] {
+  const out: Bez[] = []
+  if (P.length < 3) {
+    const a = P[0], b = P[P.length - 1]
+    return [[a[0], a[1], a[0], a[1], b[0], b[1], b[0], b[1]]]
+  }
+  const unit = (x: number, y: number): Pt => { const l = Math.hypot(x, y) || 1; return [x / l, y / l] }
+  const chunk = 400
+  for (let i = 0; i < P.length - 1; i += chunk) {
+    const j = Math.min(i + chunk, P.length - 1)
+    const t1 = unit(P[Math.min(i + 1, P.length - 1)][0] - P[Math.max(i - 1, 0)][0], P[Math.min(i + 1, P.length - 1)][1] - P[Math.max(i - 1, 0)][1])
+    const t2 = unit(P[Math.max(j - 1, 0)][0] - P[Math.min(j + 1, P.length - 1)][0], P[Math.max(j - 1, 0)][1] - P[Math.min(j + 1, P.length - 1)][1])
+    fitCubic(P.slice(i, j + 1), t1, t2, tol, out, 0)
+  }
+  return out
+}
+
+function fitCubic(P: Pt[], t1: Pt, t2: Pt, tol: number, out: Bez[], depth: number): void {
+  const n = P.length
+  const p0 = P[0], p3 = P[n - 1]
+  const seg = Math.hypot(p3[0] - p0[0], p3[1] - p0[1])
+  if (n === 2) {
+    const d = seg / 3
+    out.push([p0[0], p0[1], p0[0] + t1[0] * d, p0[1] + t1[1] * d, p3[0] + t2[0] * d, p3[1] + t2[1] * d, p3[0], p3[1]])
+    return
+  }
+  const u = new Float64Array(n)
+  for (let i = 1; i < n; i++) u[i] = u[i - 1] + Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1])
+  const total = u[n - 1] || 1
+  for (let i = 0; i < n; i++) u[i] /= total
+  let B: Bez = []
+  let iMax = Math.floor(n / 2)
+  for (let it = 0; it < 4; it++) {
+    let c00 = 0, c01 = 0, c11 = 0, x0 = 0, x1 = 0
+    for (let i = 0; i < n; i++) {
+      const t = u[i], mt = 1 - t
+      const b0 = mt * mt * mt, b1 = 3 * t * mt * mt, b2 = 3 * t * t * mt, b3 = t * t * t
+      const a1x = t1[0] * b1, a1y = t1[1] * b1, a2x = t2[0] * b2, a2y = t2[1] * b2
+      c00 += a1x * a1x + a1y * a1y; c01 += a1x * a2x + a1y * a2y; c11 += a2x * a2x + a2y * a2y
+      const tx = P[i][0] - (b0 + b1) * p0[0] - (b2 + b3) * p3[0]
+      const ty = P[i][1] - (b0 + b1) * p0[1] - (b2 + b3) * p3[1]
+      x0 += a1x * tx + a1y * ty; x1 += a2x * tx + a2y * ty
+    }
+    const det = c00 * c11 - c01 * c01
+    let a1 = seg / 3, a2 = seg / 3
+    if (Math.abs(det) > 1e-12) { a1 = (x0 * c11 - x1 * c01) / det; a2 = (c00 * x1 - c01 * x0) / det }
+    if (!(a1 > 1e-6 * seg) || !(a2 > 1e-6 * seg) || a1 > 2 * seg + 1 || a2 > 2 * seg + 1) a1 = a2 = seg / 3 // degenerate or runaway handles
+    B = [p0[0], p0[1], p0[0] + t1[0] * a1, p0[1] + t1[1] * a1, p3[0] + t2[0] * a2, p3[1] + t2[1] * a2, p3[0], p3[1]]
+    let maxErr = -1
+    for (let i = 0; i < n; i++) {
+      const t = u[i], mt = 1 - t
+      const b0 = mt * mt * mt, b1 = 3 * t * mt * mt, b2 = 3 * t * t * mt, b3 = t * t * t
+      const qx = b0 * B[0] + b1 * B[2] + b2 * B[4] + b3 * B[6], qy = b0 * B[1] + b1 * B[3] + b2 * B[5] + b3 * B[7]
+      const e = (qx - P[i][0]) ** 2 + (qy - P[i][1]) ** 2
+      if (e > maxErr) { maxErr = e; iMax = i }
+    }
+    if (maxErr < tol * tol) { out.push(B); return }
+    // Newton step on the parameters
+    for (let i = 0; i < n; i++) {
+      const t = u[i], mt = 1 - t
+      const b0 = mt * mt * mt, b1 = 3 * t * mt * mt, b2 = 3 * t * t * mt, b3 = t * t * t
+      const qx = b0 * B[0] + b1 * B[2] + b2 * B[4] + b3 * B[6] - P[i][0]
+      const qy = b0 * B[1] + b1 * B[3] + b2 * B[5] + b3 * B[7] - P[i][1]
+      const d1x = 3 * mt * mt * (B[2] - B[0]) + 6 * mt * t * (B[4] - B[2]) + 3 * t * t * (B[6] - B[4])
+      const d1y = 3 * mt * mt * (B[3] - B[1]) + 6 * mt * t * (B[5] - B[3]) + 3 * t * t * (B[7] - B[5])
+      const d2x = 6 * mt * (B[4] - 2 * B[2] + B[0]) + 6 * t * (B[6] - 2 * B[4] + B[2])
+      const d2y = 6 * mt * (B[5] - 2 * B[3] + B[1]) + 6 * t * (B[7] - 2 * B[5] + B[3])
+      const den = d1x * d1x + d1y * d1y + qx * d2x + qy * d2y
+      if (Math.abs(den) > 1e-12) u[i] = Math.min(1, Math.max(0, t - (qx * d1x + qy * d1y) / den))
+    }
+    for (let i = 1; i < n; i++) if (u[i] < u[i - 1]) u[i] = u[i - 1]
+  }
+  if (depth > 30) { out.push(B); return }
+  iMax = Math.min(Math.max(iMax, 1), n - 2)
+  const tc0 = P[iMax - 1][0] - P[iMax + 1][0], tc1 = P[iMax - 1][1] - P[iMax + 1][1]
+  const l = Math.hypot(tc0, tc1) || 1
+  fitCubic(P.slice(0, iMax + 1), t1, [tc0 / l, tc1 / l], tol, out, depth + 1)
+  fitCubic(P.slice(iMax), [-tc0 / l, -tc1 / l], t2, tol, out, depth + 1)
+}
+
+// ==================================================================== grid and colour helpers
+function boxBlur(g: Float64Array, w: number, h: number, r: number): void {
+  const tmp = new Float64Array(g.length)
+  for (let pass = 0; pass < 3; pass++) {
+    for (let j = 0; j < h; j++)
+      for (let i = 0; i < w; i++) {
+        let a = 0, c = 0
+        for (let d = -r; d <= r; d++) { const ii = i + d; if (ii >= 0 && ii < w) { a += g[j * w + ii]; c++ } }
+        tmp[j * w + i] = a / c
+      }
+    for (let j = 0; j < h; j++)
+      for (let i = 0; i < w; i++) {
+        let a = 0, c = 0
+        for (let d = -r; d <= r; d++) { const jj = j + d; if (jj >= 0 && jj < h) { a += tmp[jj * w + i]; c++ } }
+        g[j * w + i] = a / c
+      }
+  }
+}
+
+function hexRgb(h: string): [number, number, number] {
+  const v = h.length === 4 ? h.slice(1).split('').map((c) => c + c).join('') : h.slice(1, 7)
+  const n = parseInt(v, 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+
+function rgbHex(c: number[]): string {
+  return '#' + c.map((v) => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0')).join('')
+}
+
+/** sRGB 0-255 to CIE Lab (D65). */
+function lab(c: number[]): [number, number, number] {
+  const lin = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 })
+  const X = (0.4124 * lin[0] + 0.3576 * lin[1] + 0.1805 * lin[2]) / 0.95047
+  const Y = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+  const Z = (0.0193 * lin[0] + 0.1192 * lin[1] + 0.9505 * lin[2]) / 1.08883
+  const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116)
+  return [116 * f(Y) - 16, 500 * (f(X) - f(Y)), 200 * (f(Y) - f(Z))]
+}
+
+/** k-means on the image's darker cells, in Lab; returns hex colours. */
+function kmeansPalette(rgb: Float64Array, dark: Float64Array, k: number, rnd: () => number): string[] {
+  const idx: number[] = []
+  for (let i = 0; i < dark.length; i++) if (dark[i] > 0.1) idx.push(i)
+  if (idx.length < k) for (let i = 0; i < dark.length; i++) idx.push(i)
+  const sample = idx.length > 6000 ? Array.from({ length: 6000 }, () => idx[Math.floor(rnd() * idx.length)]) : idx
+  const pts = sample.map((i) => lab([rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]]))
+  const rgbs = sample.map((i) => [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]])
+  const d2 = (a: number[], b: number[]) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
+  // k-means++ start
+  const cent: number[][] = [pts[Math.floor(rnd() * pts.length)]]
+  while (cent.length < k) {
+    const ds = pts.map((p) => Math.min(...cent.map((c) => d2(p, c))))
+    let r = rnd() * ds.reduce((a, b) => a + b, 0)
+    let pick = 0
+    for (; pick < ds.length - 1; pick++) { r -= ds[pick]; if (r <= 0) break }
+    cent.push(pts[pick])
+  }
+  const asg = new Int32Array(pts.length)
+  for (let it = 0; it < 12; it++) {
+    pts.forEach((p, i) => { let b = 0; for (let c = 1; c < k; c++) if (d2(p, cent[c]) < d2(p, cent[b])) b = c; asg[i] = b })
+    for (let c = 0; c < k; c++) {
+      const m = [0, 0, 0]; let n = 0
+      pts.forEach((p, i) => { if (asg[i] === c) { m[0] += p[0]; m[1] += p[1]; m[2] += p[2]; n++ } })
+      if (n) cent[c] = m.map((v) => v / n)
+    }
+  }
+  // report each cluster as its mean sRGB colour
+  return cent.map((_, c) => {
+    const m = [0, 0, 0]; let n = 0
+    rgbs.forEach((v, i) => { if (asg[i] === c) { m[0] += v[0]; m[1] += v[1]; m[2] += v[2]; n++ } })
+    return n ? rgbHex(m.map((v) => v / n)) : '#000000'
+  })
+}

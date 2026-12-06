@@ -1,5 +1,8 @@
 // Starter sketches offered when creating a project.
 import komorebi from "./templates/komorebi.txt?raw";
+import scribblePen from "./templates/scribble-pen.txt?raw";
+import crackedStrata from "./templates/cracked-strata.txt?raw";
+import murmuration from "./templates/murmuration.txt?raw";
 
 export const TEMPLATES: Record<string, string> = {
   "Flow field": `// Flow field · evenly spaced streamlines, two pens
@@ -140,5 +143,8 @@ export default sketch((s) => {
   }
 })
 `,
+  "Scribble pen (image)": scribblePen,
+  "Cracked strata": crackedStrata,
+  "Murmuration": murmuration,
   "Komorebi (motion)": komorebi,
 };
